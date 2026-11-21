@@ -1,4 +1,3 @@
-
 // src/components/PostLogin.js
 // Responsible for handling the post-login logic after the user has authenticated with Auth0.
 

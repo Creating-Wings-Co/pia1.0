@@ -27,6 +27,7 @@ from vector_store import VectorStore
 from rag_system import RAGSystem
 from web_search import WebSearchService
 from auth0_utils import get_current_user, verify_token
+from risk import LLMExtractor, RiskSession, gemini_complete, Level
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,25 @@ rag_system = RAGSystem(
 
 web_search_service = WebSearchService()
 
+# Deterministic DV/Safety Risk Assessment Extractor & per-user sessions
+risk_extractor = LLMExtractor(
+    gemini_complete(
+        api_key=Config.GOOGLE_GEMINI_API_KEY,
+        model_name=Config.GEMINI_MODEL,
+    )
+)
+risk_sessions: Dict[str, RiskSession] = {}
+
+
+def get_or_create_risk_session(user_id: str) -> RiskSession:
+    if user_id not in risk_sessions:
+        persisted = db.get_risk_state(user_id)
+        if persisted:
+            risk_sessions[user_id] = RiskSession.from_persisted(persisted, extractor=risk_extractor)
+        else:
+            risk_sessions[user_id] = RiskSession(extractor=risk_extractor)
+    return risk_sessions[user_id]
+
 class ChatRequest(BaseModel):
     user_id: str
     conversation_id: Optional[str] = None
@@ -73,6 +93,7 @@ class ChatResponse(BaseModel):
     conversation_id: str
     escalate: bool = False
     escalation_type: Optional[str] = None
+    risk_assessment: Optional[Dict] = None
 
 
 class UserRegistration(BaseModel):
@@ -152,7 +173,11 @@ async def root():
 
     config_script = (
         "<script>window.__PIA_CONFIG__="
-        + json.dumps({"frontendUrl": Config.FRONTEND_URL})
+        + json.dumps({
+            "frontendUrl": Config.FRONTEND_URL,
+            "authOptional": Config.skip_auth0_env_requirement(),
+            "environment": Config.ENVIRONMENT,
+        })
         + ";</script>"
     )
     html = html.replace("</head>", f"{config_script}\n</head>")
@@ -179,7 +204,11 @@ async def health_check():
 @app.get("/api/config")
 async def public_config():
     """Public runtime config for the chat UI (edit-profile link, auth redirects)."""
-    return {"frontendUrl": Config.FRONTEND_URL}
+    return {
+        "frontendUrl": Config.FRONTEND_URL,
+        "authOptional": Config.skip_auth0_env_requirement(),
+        "environment": Config.ENVIRONMENT,
+    }
 
 
 @app.get("/api/auth/callback")
@@ -430,12 +459,19 @@ async def chat(
         "timestamp": datetime.utcnow()
     }
     conversation_history.append(user_message)
+
+    # Run deterministic risk engine on user message
+    risk_session = get_or_create_risk_session(user_id)
+    risk_turn = risk_session.process_message(request.message)
+    db.store_risk_state(user_id, risk_session.to_persisted())
+    risk_payload = risk_session.to_payload(risk_turn)
     
-    # Generate response using RAG with user metadata
+    # Generate response using RAG with user metadata + deterministic risk assessment
     rag_response = rag_system.generate_response(
         query=request.message,
         conversation_history=conversation_history,
-        user_metadata=user_metadata
+        user_metadata=user_metadata,
+        risk_payload=risk_payload,
     )
     
     # If web search is needed
@@ -449,13 +485,21 @@ async def chat(
                 conversation_history=conversation_history,
                 use_web_search=True,
                 web_search_results=formatted_results,
-                user_metadata=user_metadata
+                user_metadata=user_metadata,
+                risk_payload=risk_payload,
             )
     
-    # Handle escalation
-    if rag_response.get("escalate"):
-        escalation_type = rag_response.get("escalation_type", "SENSITIVE")
-        logger.warning("Escalation flagged: type=%s", escalation_type)
+    # Handle escalation (combine keyword detection + deterministic risk level)
+    risk_escalate = risk_payload.get("immediate_danger") or risk_payload.get("level") in ("HIGH", "CRITICAL")
+    escalate_flag = rag_response.get("escalate", False) or risk_escalate
+    escalation_type = rag_response.get("escalation_type")
+    if risk_payload.get("immediate_danger"):
+        escalation_type = "DANGER"
+    elif risk_escalate and not escalation_type:
+        escalation_type = "ABUSE"
+
+    if escalate_flag:
+        logger.warning("Escalation flagged: type=%s", escalation_type or "SENSITIVE")
     
     # Add assistant response to history
     assistant_message = {
@@ -471,8 +515,9 @@ async def chat(
     return ChatResponse(
         response=rag_response["response"],
         conversation_id=conversation_id,
-        escalate=rag_response.get("escalate", False),
-        escalation_type=rag_response.get("escalation_type")
+        escalate=escalate_flag,
+        escalation_type=escalation_type,
+        risk_assessment=risk_payload,
     )
 
 
@@ -495,21 +540,34 @@ async def generate_streaming_response(user_id: str, conversation_id: str, messag
     
     # Check for sensitive content early
     is_sensitive, sensitivity_type = rag_system.detect_sensitive_content(message)
+
+    # Run deterministic risk engine and immediately stream updated risk payload to the top UI bar
+    risk_session = get_or_create_risk_session(user_id)
+    risk_turn = risk_session.process_message(message)
+    db.store_risk_state(user_id, risk_session.to_persisted())
+    risk_payload = risk_session.to_payload(risk_turn)
+    yield f"data: {json.dumps({'risk_assessment': risk_payload, 'done': False})}\n\n"
     
     full_response = ""
     escalation_detected = False
     stream_error = False
 
-    # Generate streaming response with user metadata
+    # Generate streaming response with user metadata + risk assessment
     try:
         for chunk in rag_system.generate_response_stream(
             query=message,
             conversation_history=conversation_history,
-            user_metadata=user_metadata
+            user_metadata=user_metadata,
+            risk_payload=risk_payload,
         ):
             full_response += chunk
             yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
-        escalation_detected = is_sensitive
+        risk_escalate = risk_payload.get("immediate_danger") or risk_payload.get("level") in ("HIGH", "CRITICAL")
+        escalation_detected = is_sensitive or risk_escalate
+        if risk_payload.get("immediate_danger"):
+            sensitivity_type = "DANGER"
+        elif risk_escalate and not sensitivity_type:
+            sensitivity_type = "ABUSE"
     except Exception as e:
         logger.error("Error in streaming response: %s", type(e).__name__)
         stream_error = True
@@ -530,7 +588,7 @@ async def generate_streaming_response(user_id: str, conversation_id: str, messag
     if stream_error:
         yield f"data: {json.dumps({'chunk': full_response, 'done': False, 'error': True})}\n\n"
 
-    yield f"data: {json.dumps({'done': True, 'conversation_id': conversation_id, 'escalate': escalation_detected, 'escalation_type': sensitivity_type if escalation_detected else None})}\n\n"
+    yield f"data: {json.dumps({'done': True, 'conversation_id': conversation_id, 'escalate': escalation_detected, 'escalation_type': sensitivity_type if escalation_detected else None, 'risk_assessment': risk_payload})}\n\n"
 
 
 @app.post("/api/chat/stream")
@@ -604,7 +662,30 @@ async def delete_conversation(user_id: str, conversation_id: str, user: Dict = D
         raise HTTPException(status_code=403, detail="Access denied")
 
     db.clear_conversation(user_id, conversation_id)
+    risk_sessions.pop(user_id, None)
     return {"message": "Conversation deleted"}
+
+
+@app.get("/api/risk/{user_id}")
+async def get_user_risk_status(user_id: str):
+    """Get current deterministic risk assessment state for a user"""
+    session = get_or_create_risk_session(user_id)
+    return session.to_payload()
+
+
+@app.post("/api/risk/{user_id}/reset")
+async def reset_user_risk_status(user_id: str):
+    """Reset the deterministic risk assessment state for a user"""
+    risk_sessions[user_id] = RiskSession(extractor=risk_extractor)
+    db.store_risk_state(user_id, risk_sessions[user_id].to_persisted())
+    return risk_sessions[user_id].to_payload()
+
+
+@app.get("/api/conversation/{user_id}")
+async def get_latest_user_conversation(user_id: str):
+    """Get conversation history for a user to restore chat memory on page load"""
+    conversation = db.get_conversation(user_id, "default") or []
+    return {"conversation": conversation}
 
 
 @app.get("/api/health")

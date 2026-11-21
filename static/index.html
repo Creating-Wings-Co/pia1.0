@@ -3,66 +3,139 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>creating wings co</title>
-    <link rel="stylesheet" href="/static/styles.css">
+    <title>Creating Wings</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/styles.css?v=13">
 </head>
 <body>
+    <!-- Calming Dark Purple Ambient Graphic Backdrop -->
+    <div class="ambient-backdrop" aria-hidden="true">
+        <div class="ambient-orb orb-purple"></div>
+        <div class="ambient-orb orb-indigo"></div>
+        <div class="ambient-orb orb-lavender"></div>
+        <svg class="ambient-waves" viewBox="0 0 1440 900" fill="none" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice">
+            <path d="M-100 620C240 480 520 760 880 580C1180 430 1340 540 1560 440" stroke="url(#gradWave1)" stroke-width="1.5" stroke-opacity="0.35"/>
+            <path d="M-120 700C280 560 610 820 960 640C1220 500 1380 610 1580 520" stroke="url(#gradWave2)" stroke-width="1.2" stroke-opacity="0.22"/>
+            <path d="M-80 280C260 150 620 390 980 240C1240 130 1390 250 1540 180" stroke="url(#gradWave1)" stroke-width="1.2" stroke-opacity="0.2"/>
+            <defs>
+                <linearGradient id="gradWave1" x1="0" y1="0" x2="1440" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#a855f7" stop-opacity="0"/>
+                    <stop offset="50%" stop-color="#c084fc" stop-opacity="0.8"/>
+                    <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+                </linearGradient>
+                <linearGradient id="gradWave2" x1="0" y1="0" x2="1440" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#6366f1" stop-opacity="0"/>
+                    <stop offset="50%" stop-color="#a855f7" stop-opacity="0.7"/>
+                    <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+                </linearGradient>
+            </defs>
+        </svg>
+    </div>
+
     <div class="container">
         <div class="chat-container">
-            <div class="chat-header">
+            <header class="chat-header">
                 <div class="header-content">
-                    <div class="header-text">
-                        <h1>Creating Wings</h1>
-                        <p class="subtitle">Meet Pia - Your Financial Empowerment Assistant</p>
+                    <div class="brand-group">
+                        <img src="/static/logo.png" alt="Creating Wings Logo" class="brand-logo" />
                     </div>
-                        <div
+
+                    <!-- Simplified Professional Risk Assessment Header Widget -->
+                    <div id="riskStatusBar" class="risk-status-bar level-low" aria-live="polite">
+                        <div class="risk-bar-main">
+                            <div class="risk-bar-left">
+                                <span id="riskPulseDot" class="risk-pulse-dot"></span>
+                                <span class="risk-title">Risk Assessment</span>
+                                <span id="riskLevelBadge" class="risk-level-badge">Low Risk</span>
+                            </div>
+
+                            <div class="risk-bar-right">
+                                <div class="risk-scale-steps" aria-label="Risk Assessment Scale">
+                                    <span class="scale-step step-low active">Low</span>
+                                    <span class="scale-step step-moderate">Moderate</span>
+                                    <span class="scale-step step-high">High</span>
+                                    <span class="scale-step step-critical">Critical</span>
+                                </div>
+
+                                <div class="risk-meter-wrapper" title="Risk Assessment Scale">
+                                    <div class="risk-meter-track">
+                                        <div id="riskMeterFill" class="risk-meter-fill" style="width: 8%;"></div>
+                                    </div>
+                                    <span id="riskScoreText" class="risk-score-text">0%</span>
+                                </div>
+
+                                <button id="riskDetailsToggle" type="button" class="risk-details-toggle" style="display: none;" aria-label="Toggle risk assessment details">
+                                    &#9662;
+                                </button>
+                            </div>
+                        </div>
+
+                        <div id="riskDetailsDrawer" class="risk-details-drawer" style="display: none;">
+                            <div class="risk-details-row">
+                                <div id="riskFactorsList" class="risk-factors-chips">
+                                    <span class="risk-chip-empty">No elevated risk indicators detected</span>
+                                </div>
+                                <button id="riskResetBtn" type="button" class="risk-reset-btn">Reset</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div
                         id="userProfile"
                         class="user-profile"
                         style="display: none;"
                         role="button"
                         tabindex="0"
                         aria-label="Open profile editor"
-                        >
-                            <div class="user-info">
-                                <div class="user-avatar">
+                    >
+                        <div class="user-info">
+                            <div class="user-avatar">
                                 <span id="userInitials">U</span>
-                                </div>
-                                <div class="user-details">
+                            </div>
+                            <div class="user-details">
                                 <span id="userName" class="user-name">User</span>
                                 <span id="userEmail" class="user-email">user@example.com</span>
-                                </div>
                             </div>
                         </div>
+                    </div>
                 </div>
-            </div>
-            
-            <div id="chatMessages" class="chat-messages">
+            </header>
+
+            <main id="chatMessages" class="chat-messages">
                 <div class="welcome-message" id="welcomeMessage">
                     <p>Hello. How can I help you today?</p>
                 </div>
-            </div>
-            
-            <div id="chatInputContainer" class="chat-input-container" style="display: none;">
-                <div class="input-wrapper">
-                    <input 
-                        type="text" 
-                        id="chatInput" 
-                        placeholder="Type your message..." 
-                        autocomplete="off"
-                        disabled
-                    >
-                    <button id="sendButton" class="btn-send" disabled>
-                        <span>Send</span>
-                    </button>
-                </div>
+            </main>
+
+            <footer id="chatInputContainer" class="chat-input-container" style="display: none;">
                 <div id="escalationNotice" class="escalation-notice" style="display: none;">
                     <p></p>
                 </div>
-            </div>
+                <div class="input-wrapper">
+                    <input
+                        type="text"
+                        id="chatInput"
+                        placeholder="Share what's on your mind or ask a question..."
+                        autocomplete="off"
+                        disabled
+                    >
+                    <button id="sendButton" class="btn-send" disabled aria-label="Send message">
+                        <span>Send</span>
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <line x1="22" y1="2" x2="11" y2="13"></line>
+                            <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                        </svg>
+                    </button>
+                </div>
+                <div class="input-footer-note">
+                    <span>Confidential Support &bull; National DV Hotline: <strong>1-800-799-7233</strong> (or text START to 88788)</span>
+                </div>
+            </footer>
         </div>
     </div>
-    
-    <script src="/static/script.js?v=5"></script>
+
+    <script src="/static/script.js?v=10"></script>
 </body>
 </html>
-
