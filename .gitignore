@@ -11,6 +11,7 @@ ENV/
 vector_db/
 *.db
 *.sqlite
+.local_dev_db.json
 .DS_Store
 *.log
 

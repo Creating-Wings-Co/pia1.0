@@ -8,6 +8,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 
+import certifi
 from pymongo import MongoClient, ASCENDING
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
@@ -39,6 +40,106 @@ def _mask_pii_in_text(text: str) -> str:
     return redacted
 
 
+class _InMemoryCollection:
+    """Fallback local JSON-persisted Mongo-like collection when Atlas IP whitelist blocks local dev."""
+
+    def __init__(self, name: str, file_path: str = ".local_dev_db.json"):
+        self.name = name
+        self.file_path = file_path
+        self._docs: List[Dict] = self._load()
+
+    def _load(self) -> List[Dict]:
+        import json
+        import os
+        if not os.path.exists(self.file_path):
+            return []
+        try:
+            with open(self.file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data.get(self.name, [])
+        except Exception:
+            return []
+
+    def _save(self):
+        import json
+        import os
+        data = {}
+        if os.path.exists(self.file_path):
+            try:
+                with open(self.file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data[self.name] = self._docs
+        try:
+            with open(self.file_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, default=str, indent=2)
+        except Exception:
+            pass
+
+    def index_information(self) -> Dict:
+        return {}
+
+    def create_index(self, *args, **kwargs):
+        return "in_memory_idx"
+
+    def insert_one(self, doc: Dict):
+        copy_doc = dict(doc)
+        copy_doc.setdefault("_id", len(self._docs) + 1)
+        self._docs.append(copy_doc)
+        self._save()
+        return copy_doc
+
+    def find_one(self, query: Dict) -> Optional[Dict]:
+        for d in self._docs:
+            if self._matches(d, query):
+                return dict(d)
+        return None
+
+    def update_one(self, query: Dict, update: Dict, upsert: bool = False):
+        for d in self._docs:
+            if self._matches(d, query):
+                if "$set" in update:
+                    d.update(update["$set"])
+                self._save()
+                return
+        if upsert:
+            new_doc = {}
+            for k, v in query.items():
+                if not k.startswith("$"):
+                    new_doc[k] = v
+            if "$set" in update:
+                new_doc.update(update["$set"])
+            self.insert_one(new_doc)
+
+    def delete_one(self, query: Dict):
+        for i, d in enumerate(self._docs):
+            if self._matches(d, query):
+                self._docs.pop(i)
+                self._save()
+                return
+
+    def delete_many(self, query: Dict):
+        class _Res:
+            deleted_count = 0
+        return _Res()
+
+    def _matches(self, doc: Dict, query: Dict) -> bool:
+        for k, v in query.items():
+            if k == "$or" and isinstance(v, list):
+                if any(self._matches(doc, sub) for sub in v):
+                    continue
+                return False
+            if isinstance(v, dict) and "$regex" in v:
+                pattern = v["$regex"]
+                flags = re.I if "i" in v.get("$options", "") else 0
+                if not re.match(pattern, str(doc.get(k, "")), flags):
+                    return False
+            elif doc.get(k) != v:
+                return False
+        return True
+
+
 class Database:
     """MongoDB database for users and conversations"""
 
@@ -48,7 +149,13 @@ class Database:
         db_name: str = "creating_wings",
         max_conversation_messages: Optional[int] = None,
     ):
-        self.client = MongoClient(mongo_uri)
+        client_kwargs = {"serverSelectionTimeoutMS": 5000}
+        try:
+            client_kwargs["tlsCAFile"] = certifi.where()
+        except Exception:
+            pass
+
+        self.client = MongoClient(mongo_uri, **client_kwargs)
         self.db = self.client[db_name]
         self.users = self.db["users"]
         self.conversations = self.db["chats"]
@@ -61,14 +168,24 @@ class Database:
 
     def init_db(self):
         """Initialize collections and indexes"""
-        self._ensure_index(self.users, "auth0_sub", unique=True)
-        self._ensure_index(self.users, "email", unique=True)
+        try:
+            self._ensure_index(self.users, "auth0_sub", unique=True)
+            self._ensure_index(self.users, "email", unique=True)
 
-        self._ensure_index(self.conversations, "auth0_sub", unique=True)
-        self._ensure_index(self.conversations, "updatedAt")
+            self._ensure_index(self.conversations, "auth0_sub", unique=True)
+            self._ensure_index(self.conversations, "updatedAt")
 
-        if not Config.DISABLE_CONSOLE_LOGS:
-            logger.info("MongoDB initialized")
+            if not Config.DISABLE_CONSOLE_LOGS:
+                logger.info("MongoDB initialized")
+        except Exception as e:
+            if Config.is_production():
+                raise
+            logger.warning(
+                "MongoDB Atlas unreachable (%s) — falling back to in-memory dev store so local backend works offline/without IP whitelist.",
+                type(e).__name__,
+            )
+            self.users = _InMemoryCollection("users")
+            self.conversations = _InMemoryCollection("chats")
 
     def _ensure_index(self, collection, field: str, unique: bool = False):
         index_name = f"{field}_1"
@@ -201,6 +318,25 @@ class Database:
         except Exception as e:
             logger.error("Error getting conversation: %s", type(e).__name__)
             return None
+
+    def get_risk_state(self, auth0_sub: str) -> Optional[Dict]:
+        try:
+            doc = self.conversations.find_one({"auth0_sub": auth0_sub})
+            if not doc:
+                return None
+            return doc.get("risk_state")
+        except Exception:
+            return None
+
+    def store_risk_state(self, auth0_sub: str, risk_state: Dict):
+        try:
+            self.conversations.update_one(
+                {"auth0_sub": auth0_sub},
+                {"$set": {"risk_state": risk_state}},
+                upsert=True,
+            )
+        except Exception:
+            pass
 
     def clear_conversation(self, auth0_sub: str, conversation_id: str):
         try:

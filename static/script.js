@@ -180,10 +180,62 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     
     sendButton.addEventListener('click', sendMessage);
+
+    // Risk details drawer toggle & reset button
+    const riskDetailsToggle = document.getElementById('riskDetailsToggle');
+    const riskDetailsDrawer = document.getElementById('riskDetailsDrawer');
+    if (riskDetailsToggle && riskDetailsDrawer) {
+        riskDetailsToggle.addEventListener('click', () => {
+            const isHidden = riskDetailsDrawer.style.display === 'none';
+            riskDetailsDrawer.style.display = isHidden ? 'block' : 'none';
+            riskDetailsToggle.innerHTML = isHidden ? '&#9652;' : '&#9662;';
+        });
+    }
+
+    const riskResetBtn = document.getElementById('riskResetBtn');
+    if (riskResetBtn) {
+        riskResetBtn.addEventListener('click', async () => {
+            if (!userId) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/risk/${encodeURIComponent(userId)}/reset`, {
+                    method: 'POST'
+                });
+                if (res.ok) {
+                    const payload = await res.json();
+                    updateRiskStatusBar(payload);
+                }
+            } catch (err) {
+                console.warn('Could not reset risk status:', err);
+            }
+        });
+    }
 });
 
-// Backend requires authentication - redirect unauthenticated users to frontend
-function redirectToFrontend() {
+// Backend requires authentication in production; in dev (authOptional), auto-create anonymous guest session
+async function redirectToFrontend() {
+    const isAuthOptional =
+        (window.__PIA_CONFIG__ && window.__PIA_CONFIG__.authOptional) ||
+        window.location.hostname === '127.0.0.1' ||
+        window.location.hostname === 'localhost';
+
+    if (isAuthOptional) {
+        console.log('🛠️ Dev mode (authOptional): auto-creating guest session on backend...');
+        try {
+            const res = await fetch(`${API_BASE}/api/user/anonymous`, { method: 'POST' });
+            if (res.ok) {
+                const userData = await res.json();
+                userId = userData.user_id;
+                localStorage.setItem('userId', userId);
+                displayUserProfile(userData);
+                updateWelcomeMessage(userData.name);
+                enableChat();
+                return;
+            }
+        } catch (err) {
+            console.error('Could not create dev guest session:', err);
+        }
+    }
+
     const frontendUrl = getFrontendUrl();
 
     console.log('🔐 Authentication required - redirecting to frontend:', frontendUrl);
@@ -478,6 +530,112 @@ function enableChat() {
         redirectToFrontend();
         return;
     }
+
+    // Load current risk assessment state and restore conversation memory for this user
+    fetchUserRiskStatus(userId);
+    loadConversationHistory(userId);
+}
+
+async function loadConversationHistory(uid) {
+    try {
+        const res = await fetch(`${API_BASE}/api/conversation/${encodeURIComponent(uid)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const history = data.conversation || [];
+        if (history.length === 0) return;
+
+        // Avoid duplicating if messages are already rendered
+        const existingMessages = document.querySelectorAll('#chatMessages .message');
+        if (existingMessages.length > 0) return;
+
+        for (const msg of history) {
+            if (msg.role && msg.content) {
+                addMessage(msg.role, msg.content);
+            }
+        }
+    } catch (err) {
+        console.warn('Could not restore conversation history:', err);
+    }
+}
+
+async function fetchUserRiskStatus(uid) {
+    try {
+        const res = await fetch(`${API_BASE}/api/risk/${encodeURIComponent(uid)}`);
+        if (res.ok) {
+            const payload = await res.json();
+            updateRiskStatusBar(payload);
+        }
+    } catch (err) {
+        console.warn('Could not load initial risk status:', err);
+    }
+}
+
+function updateRiskStatusBar(risk) {
+    if (!risk) return;
+    const bar = document.getElementById('riskStatusBar');
+    const badge = document.getElementById('riskLevelBadge');
+    const rangeText = document.getElementById('riskRangeText');
+    const meterFill = document.getElementById('riskMeterFill');
+    const scoreText = document.getElementById('riskScoreText');
+    const toggleBtn = document.getElementById('riskDetailsToggle');
+    const factorsList = document.getElementById('riskFactorsList');
+    const effectiveVal = document.getElementById('riskEffectiveVal');
+    const floorLevelVal = document.getElementById('riskFloorLevelVal');
+    const rawPointsVal = document.getElementById('riskRawPointsVal');
+
+    if (!bar || !badge || !meterFill || !scoreText) return;
+
+    const levelKey = (risk.level || 'LOW').toLowerCase();
+    bar.className = `risk-status-bar level-${levelKey}`;
+
+    // Update 4-stage segmented pill scale (Low | Moderate | High | Critical)
+    const steps = bar.querySelectorAll('.scale-step');
+    steps.forEach(step => {
+        step.classList.toggle('active', step.classList.contains(`step-${levelKey}`));
+    });
+
+    const displayScore = typeof risk.display_score === 'number'
+        ? Math.round(risk.display_score)
+        : (typeof risk.normalized_score === 'number' ? Math.round(risk.normalized_score) : 0);
+
+    const fillWidth = risk.active ? Math.min(100, Math.max(8, displayScore)) : 8;
+    meterFill.style.width = `${fillWidth}%`;
+    scoreText.textContent = `${displayScore}%`;
+
+    const shortLabels = {
+        low: 'Low Risk',
+        moderate: 'Moderate Risk',
+        high: 'High Risk',
+        critical: 'Critical Risk',
+    };
+    badge.textContent = shortLabels[levelKey] || risk.level_label || 'Low Risk';
+    if (toggleBtn) {
+        toggleBtn.style.display = risk.active ? 'inline-block' : 'none';
+    }
+
+    if (effectiveVal) effectiveVal.textContent = `${displayScore} / 100 (${risk.level_label || risk.level})`;
+    if (floorLevelVal) {
+        floorLevelVal.textContent = (risk.floor_level_label && !risk.floor_level_label.startsWith('Low'))
+            ? `Triggered → ${risk.floor_level_label}`
+            : 'Not triggered';
+    }
+    if (rawPointsVal) {
+        rawPointsVal.textContent = `${risk.points || 0} / ${risk.max_points || 131} pts (${risk.normalized_score || 0}%)`;
+    }
+
+    if (factorsList) {
+        const factors = risk.yes_factors || [];
+        if (factors.length === 0) {
+            factorsList.innerHTML = '<span class="risk-chip-empty">No elevated risk indicators detected</span>';
+        } else {
+            factorsList.innerHTML = factors
+                .map(f => {
+                    const label = f.id.replace(/_/g, ' ');
+                    return `<span class="risk-chip tier-${f.tier}" title="${f.description}">${label}</span>`;
+                })
+                .join('');
+        }
+    }
 }
 
 
@@ -574,6 +732,10 @@ async function sendMessage() {
                         
                         if (data.error) {
                             throw new Error('Streaming error occurred');
+                        }
+
+                        if (data.risk_assessment) {
+                            updateRiskStatusBar(data.risk_assessment);
                         }
                         
                         if (data.chunk) {

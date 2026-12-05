@@ -292,20 +292,18 @@ Generate questions now:"""
     
     def generate_response_stream(self, query: str, conversation_history: List[Dict] = None, 
                                  use_web_search: bool = False, web_search_results: str = "",
-                                 user_metadata: Optional[Dict] = None) -> Generator[str, None, None]:
+                                 user_metadata: Optional[Dict] = None,
+                                 risk_payload: Optional[Dict] = None) -> Generator[str, None, None]:
         """Generate streaming response using RAG"""
-        # Check for sensitive content
+        # Check for immediate suicide/self-harm danger or immediate abuser-present emergency
         is_sensitive, sensitivity_type = self.detect_sensitive_content(query)
         
-        if is_sensitive:
-            escalation_responses = {
-                "DANGER": "I'm concerned about your safety. **Please contact 911 immediately** or the National Suicide Prevention Lifeline at **988** for immediate help.",
-                "ABUSE": "I want to make sure you get the support you need. Please contact the **National Domestic Violence Hotline at 1-800-799-7233** for confidential support and resources.",
-                "SENSITIVE": "I understand this is an important concern. For comprehensive support with this financial situation, I recommend connecting with a **certified financial planner** or calling the **Consumer Financial Protection Bureau at 1-855-411-2372** for guidance."
-            }
-            response_text = escalation_responses.get(sensitivity_type, 
-                "I want to make sure you get the best support. Please contact **911 for emergencies** or a professional counselor for assistance.")
-            
+        if sensitivity_type == "DANGER" or (risk_payload and risk_payload.get("immediate_danger")):
+            response_text = (
+                "I'm deeply concerned about your immediate safety. **Please call 911 right now** if it is safe to do so, "
+                "or reach the **National Domestic Violence Hotline at 1-800-799-7233** (or text **START to 88788**), "
+                "or the **Suicide & Crisis Lifeline at 988**."
+            )
             for char in response_text:
                 yield char
             return
@@ -317,8 +315,9 @@ Generate questions now:"""
         # Retrieve relevant documents
         retrieved_docs = self.vector_store.search(main_query, n_results=7)
         
-        # Check if query is contextual (relevant to knowledge base)
-        is_contextual = self.is_query_contextual(retrieved_docs, threshold=0.85)
+        # Check if query is contextual (relevant to knowledge base) or has active risk assessment
+        risk_active = bool(risk_payload and risk_payload.get("active"))
+        is_contextual = risk_active or is_sensitive or self.is_query_contextual(retrieved_docs, threshold=0.85)
         
         # Check if this is the first message in the conversation
         is_first_message = (
@@ -385,16 +384,37 @@ Generate questions now:"""
             web_search_info = f"\n\nAdditional Information from Web Search:\n{web_search_results}\n"
         elif needs_web_search and not web_search_results:
             web_search_info = "\n\nNote: The requested information is not fully available in the knowledge base. Provide a helpful answer based on your knowledge while indicating limitations.\n"
+
+        risk_context = ""
+        if risk_active and risk_payload:
+            summary_str = risk_payload.get("summary_for_llm", "")
+            next_q = risk_payload.get("next_question")
+            followup_instruction = ""
+            if next_q and next_q.get("question"):
+                followup_instruction = (
+                    f"\nIMPORTANT FOLLOW-UP QUESTION TO INCLUDE:\n"
+                    f"To help assess her safety accurately without overwhelming her, gently and empathetically weave this single follow-up question at the end of your response: "
+                    f"\"{next_q['question']}\" (Also let her know she can skip it if she prefers not to answer)."
+                )
+            risk_context = (
+                f"\n\nDETERMINISTIC SAFETY & RISK ASSESSMENT ENGINE OUTPUT:\n"
+                f"{summary_str}\n"
+                f"Guidelines for using this risk assessment:\n"
+                f"- Validate her feelings and address her immediate concern with trauma-informed warmth.\n"
+                f"- If Risk Level is High or Critical, prioritize safety planning, confidential hotlines (National DV Hotline 1-800-799-7233 or text START to 88788), and safe financial steps (e.g., protecting digital privacy/paperless statements before making financial moves).\n"
+                f"{followup_instruction}\n"
+            )
         
         # Build the enhanced prompt
         full_prompt = f"""{self.system_prompt}
 
-Based on the following context from the knowledge base, please answer the user's question about women's finance.
+Based on the following context from the knowledge base, please answer the user's question about women's finance and safety empowerment.
 
 Context from Knowledge Base:
 {context}
 {web_search_info}
 {user_context}
+{risk_context}
 
 Previous Conversation:
 {history_context if history_context else "No previous conversation."}
@@ -405,7 +425,8 @@ Instructions:
 - Provide a helpful, empathetic, and accurate answer
 - Use proper markdown formatting with **bold** for emphasis
 - Structure your response with clear paragraphs and bullet points
-- If you need more information, ask 1-2 specific clarifying questions
+- If a DETERMINISTIC SAFETY & RISK ASSESSMENT follow-up question is provided above, ask ONLY that single question at the end of your reply
+- Otherwise, if you need more information, ask 1-2 specific clarifying questions
 - If information is not fully available, be honest and suggest next steps
 - Format for readability with proper line breaks
 
@@ -435,10 +456,11 @@ Now provide your response:"""
     
     def generate_response(self, query: str, conversation_history: List[Dict] = None, 
                          use_web_search: bool = False, web_search_results: str = "",
-                         user_metadata: Optional[Dict] = None) -> Dict:
+                         user_metadata: Optional[Dict] = None,
+                         risk_payload: Optional[Dict] = None) -> Dict:
         """Generate non-streaming response using RAG (for backwards compatibility)"""
         full_response = ""
-        for chunk in self.generate_response_stream(query, conversation_history, use_web_search, web_search_results, user_metadata):
+        for chunk in self.generate_response_stream(query, conversation_history, use_web_search, web_search_results, user_metadata, risk_payload=risk_payload):
             full_response += chunk
         
         # Check for escalation in the response
