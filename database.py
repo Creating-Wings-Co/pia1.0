@@ -22,9 +22,6 @@ _EMAIL_RE = re.compile(
 _PHONE_RE = re.compile(
     r"\b(?:\+?\d{1,3}[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}\b",
 )
-# Toll-free numbers belong to helplines and businesses, never to a person. Masking them
-# would blank out the hotline in saved replies, which are shown again and read out loud.
-_TOLL_FREE_RE = re.compile(r"(?:\+?1[-.\s]?)?\(?8(?:00|33|44|55|66|77|88)\)?[-.\s]?\d{3}[-.\s]?\d{4}")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 # 13–19 digit sequences (cards / long account numbers); allow separators
 _LONG_DIGITS_RE = re.compile(
@@ -37,9 +34,7 @@ def _mask_pii_in_text(text: str) -> str:
     if not text or not isinstance(text, str):
         return text
     redacted = _EMAIL_RE.sub("[redacted]", text)
-    redacted = _PHONE_RE.sub(
-        lambda m: m.group() if _TOLL_FREE_RE.fullmatch(m.group()) else "[redacted]", redacted
-    )
+    redacted = _PHONE_RE.sub("[redacted]", redacted)
     redacted = _SSN_RE.sub("[redacted]", redacted)
     redacted = _LONG_DIGITS_RE.sub("[redacted]", redacted)
     return redacted
