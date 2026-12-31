@@ -488,6 +488,7 @@ async function sendMessage() {
     
     // Clear input
     chatInput.value = '';
+    window.piaVoice?.messageSent();
     
     // Add user message to chat
     const userMessageId = addMessage('user', message);
@@ -497,6 +498,7 @@ async function sendMessage() {
     isWaitingForResponse = true;
     chatInput.disabled = true;
     document.getElementById('sendButton').disabled = true;
+    document.getElementById('micButton').disabled = true;
     
     // Hide escalation notice
     document.getElementById('escalationNotice').style.display = 'none';
@@ -508,7 +510,8 @@ async function sendMessage() {
     try {
         const requestBody = {
             user_id: String(userId),
-            message: message
+            message: message,
+            spoken: Boolean(window.piaVoice?.inCall)
         };
         
         if (conversationId) {
@@ -588,6 +591,9 @@ async function sendMessage() {
                             
                             // Remove streaming class
                             assistantMessageEl.classList.remove('streaming');
+
+                            // Read out on a call, or if the person turned that on
+                            window.piaVoice?.replied();
                         }
                     } catch (e) {
                         console.error('Error parsing SSE data:', e);
@@ -605,7 +611,8 @@ async function sendMessage() {
         isWaitingForResponse = false;
         chatInput.disabled = false;
         document.getElementById('sendButton').disabled = false;
-        chatInput.focus();
+        document.getElementById('micButton').disabled = false;
+        if (!window.piaVoice?.inCall) chatInput.focus(); // don't pop up a phone's keyboard mid-call
     }
 }
 

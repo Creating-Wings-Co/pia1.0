@@ -640,6 +640,7 @@ body {
 
 #chatInput {
     flex: 1;
+    min-width: 0;
     padding: 10px 4px;
     border: none;
     background: transparent;
@@ -684,6 +685,68 @@ body {
     background: #e2e8f0;
     color: #94a3b8;
     cursor: not-allowed;
+}
+
+.btn-mic {
+    display: inline-flex;
+    padding: 10px;
+    background: transparent;
+    color: #165d79;
+    border: none;
+    border-radius: 9px;
+    cursor: pointer;
+}
+
+.btn-mic:hover:not(:disabled) {
+    background: #e2e8f0;
+}
+
+.btn-mic.recording,
+.btn-mic.recording:hover:not(:disabled) {
+    background: #dc2626;
+    color: #ffffff;
+}
+
+.btn-mic:disabled {
+    color: #94a3b8;
+    cursor: not-allowed;
+}
+
+.btn-mic[hidden],
+.voice-action[hidden],
+.read-aloud[hidden] {
+    display: none;
+}
+
+.voice-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    margin-top: 8px;
+    font-size: 12.5px;
+    color: #475569;
+}
+
+.voice-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    color: #165d79;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 7px;
+    font: inherit;
+    cursor: pointer;
+}
+
+.read-aloud {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    cursor: pointer;
 }
 
 .input-footer-note {

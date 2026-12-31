@@ -1,7 +1,8 @@
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Depends, Header, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict
 import uuid
@@ -29,6 +30,8 @@ from vector_store import VectorStore
 from rag_system import RAGSystem
 from web_search import WebSearchService
 from risk import LLMExtractor, RiskSession, gemini_complete, Level
+from language import understand
+from voice import AUDIO_TYPES, MAX_AUDIO_BYTES, VoiceError, forget_reply, forget_transcript, speak, transcribe
 from auth0_utils import get_current_user, get_verified_profile, delete_auth0_user
 
 logger = logging.getLogger(__name__)
@@ -66,12 +69,11 @@ rag_system = RAGSystem(
 web_search_service = WebSearchService()
 
 # Deterministic DV/Safety Risk Assessment Extractor & per-user sessions
-risk_extractor = LLMExtractor(
-    gemini_complete(
-        api_key=Config.GOOGLE_GEMINI_API_KEY,
-        model_name=Config.GEMINI_MODEL,
-    )
+llm_complete = gemini_complete(
+    api_key=Config.GOOGLE_GEMINI_API_KEY,
+    model_name=Config.GEMINI_MODEL,
 )
+risk_extractor = LLMExtractor(llm_complete)
 risk_sessions: Dict[str, RiskSession] = {}
 
 
@@ -88,6 +90,7 @@ class ChatRequest(BaseModel):
     user_id: str
     conversation_id: Optional[str] = None
     message: str
+    spoken: bool = False  # true on a voice call: the reply is short and has no formatting
 
 
 class ChatResponse(BaseModel):
@@ -169,10 +172,10 @@ def require_user_access(
     return load_user_or_404(user_id)
 
 
-def resolve_chat_user(request: ChatRequest, authorization: Optional[str]) -> Dict:
+def resolve_chat_user(user_id: Optional[str], authorization: Optional[str]) -> Dict:
     """The user a chat message belongs to: the token's user, or a guest without a token."""
-    if not authorization and is_guest_id(request.user_id):
-        return load_user_or_404(request.user_id)
+    if not authorization and is_guest_id(user_id):
+        return load_user_or_404(user_id)
     return load_user_or_404(get_current_user(authorization).get("sub"))
 
 
@@ -190,16 +193,17 @@ async def root():
             "frontendUrl": Config.FRONTEND_URL,
             "authOptional": Config.skip_auth0_env_requirement(),
             "environment": Config.ENVIRONMENT,
+            "voice": bool(Config.ELEVENLABS_API_KEY),
         })
         + ";</script>"
     )
     html = html.replace("</head>", f"{config_script}\n</head>")
 
-    # Version the script by its content so browsers never pair a new server with an old script
-    script_path = os.path.join(os.path.dirname(__file__), "static", "script.js")
-    with open(script_path, "rb") as f:
-        script_version = hashlib.sha256(f.read()).hexdigest()[:12]
-    html = re.sub(r"script\.js\?v=\w+", f"script.js?v={script_version}", html)
+    # Version these by content so browsers never pair a new server with old files
+    for name in ("script.js", "voice.js", "styles.css"):
+        with open(os.path.join(os.path.dirname(__file__), "static", name), "rb") as f:
+            version = hashlib.sha256(f.read()).hexdigest()[:12]
+        html = re.sub(rf"{re.escape(name)}\?v=\w+", f"{name}?v={version}", html)
 
     return HTMLResponse(
         html,
@@ -227,6 +231,7 @@ async def public_config():
         "frontendUrl": Config.FRONTEND_URL,
         "authOptional": Config.skip_auth0_env_requirement(),
         "environment": Config.ENVIRONMENT,
+        "voice": bool(Config.ELEVENLABS_API_KEY),
     }
 
 
@@ -393,7 +398,7 @@ async def chat(
     authorization: Optional[str] = Header(None)
 ):
     """Handle chat messages for the signed-in user or a guest"""
-    db_user = resolve_chat_user(request, authorization)
+    db_user = resolve_chat_user(request.user_id, authorization)
     user_id = db_user["auth0_sub"]
     
     conversation_id = request.conversation_id or str(uuid.uuid4())
@@ -412,33 +417,40 @@ async def chat(
     }
     conversation_history.append(user_message)
 
+    # Safety checks and search run on English, whatever language the message is in
+    understood = understand(request.message, llm_complete)
+
     # Run deterministic risk engine on user message
     risk_session = get_or_create_risk_session(user_id)
-    risk_turn = risk_session.process_message(request.message)
+    risk_turn = risk_session.process_message(understood.english)
     db.store_risk_state(user_id, risk_session.to_persisted())
     risk_payload = risk_session.to_payload(risk_turn)
     
     # Generate response using RAG with user metadata + deterministic risk assessment
     rag_response = rag_system.generate_response(
-        query=request.message,
+        query=understood.english,
         conversation_history=conversation_history,
         user_metadata=user_metadata,
         risk_payload=risk_payload,
+        language=understood.language,
+        spoken=request.spoken,
     )
     
     # If web search is needed
     if rag_response.get("requires_web_search") and not Config.DISABLE_CONSOLE_LOGS:
         logger.info("Performing web search for additional information")
-        search_results = web_search_service.search(request.message)
+        search_results = web_search_service.search(understood.english)
         if search_results:
             formatted_results = web_search_service.format_search_results(search_results)
             rag_response = rag_system.generate_response(
-                query=request.message,
+                query=understood.english,
                 conversation_history=conversation_history,
                 use_web_search=True,
                 web_search_results=formatted_results,
                 user_metadata=user_metadata,
                 risk_payload=risk_payload,
+                language=understood.language,
+                spoken=request.spoken,
             )
     
     # Handle escalation (combine keyword detection + deterministic risk level)
@@ -473,7 +485,7 @@ async def chat(
     )
 
 
-async def generate_streaming_response(user_id: str, conversation_id: str, message: str):
+async def generate_streaming_response(user_id: str, conversation_id: str, message: str, spoken: bool = False):
     """Generator function for streaming responses"""
     # Get conversation history
     conversation_history = db.get_conversation(user_id, conversation_id) or []
@@ -490,12 +502,15 @@ async def generate_streaming_response(user_id: str, conversation_id: str, messag
     }
     conversation_history.append(user_message)
     
+    # Safety checks and search run on English, whatever language the message is in
+    understood = understand(message, llm_complete)
+
     # Check for sensitive content early
-    is_sensitive, sensitivity_type = rag_system.detect_sensitive_content(message)
+    is_sensitive, sensitivity_type = rag_system.detect_sensitive_content(understood.english)
 
     # Run deterministic risk engine and immediately stream updated risk payload to the top UI bar
     risk_session = get_or_create_risk_session(user_id)
-    risk_turn = risk_session.process_message(message)
+    risk_turn = risk_session.process_message(understood.english)
     db.store_risk_state(user_id, risk_session.to_persisted())
     risk_payload = risk_session.to_payload(risk_turn)
     yield f"data: {json.dumps({'risk_assessment': risk_payload, 'done': False})}\n\n"
@@ -507,10 +522,12 @@ async def generate_streaming_response(user_id: str, conversation_id: str, messag
     # Generate streaming response with user metadata + risk assessment
     try:
         for chunk in rag_system.generate_response_stream(
-            query=message,
+            query=understood.english,
             conversation_history=conversation_history,
             user_metadata=user_metadata,
             risk_payload=risk_payload,
+            language=understood.language,
+            spoken=spoken,
         ):
             full_response += chunk
             yield f"data: {json.dumps({'chunk': chunk, 'done': False})}\n\n"
@@ -549,12 +566,12 @@ async def chat_stream(
     authorization: Optional[str] = Header(None)
 ):
     """Handle streaming chat for the signed-in user or a guest"""
-    user_id = resolve_chat_user(request, authorization)["auth0_sub"]
+    user_id = resolve_chat_user(request.user_id, authorization)["auth0_sub"]
     
     conversation_id = request.conversation_id or str(uuid.uuid4())
     
     return StreamingResponse(
-        generate_streaming_response(user_id, conversation_id, request.message),
+        generate_streaming_response(user_id, conversation_id, request.message, request.spoken),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -562,6 +579,69 @@ async def chat_stream(
             "X-Accel-Buffering": "no"
         }
     )
+
+
+def require_voice() -> None:
+    if not Config.ELEVENLABS_API_KEY:
+        raise HTTPException(status_code=404, detail="Voice is turned off")
+
+
+@app.post("/api/voice/transcribe")
+async def transcribe_voice(
+    request: Request,
+    background: BackgroundTasks,
+    x_pia_user: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    """Turn a recording (the raw request body) into text. Saves nothing and does not message Pia."""
+    require_voice()
+    await run_in_threadpool(resolve_chat_user, x_pia_user, authorization)
+
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type not in AUDIO_TYPES:
+        raise HTTPException(status_code=415, detail="Unsupported recording type")
+
+    # Read by hand: a form upload would spool larger recordings to disk
+    audio = bytearray()
+    async for chunk in request.stream():
+        audio += chunk
+        if len(audio) > MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="Recording is too long")
+    if not audio:
+        raise HTTPException(status_code=400, detail="Recording is empty")
+
+    try:
+        text, transcript_id = await run_in_threadpool(transcribe, bytes(audio), content_type)
+    except VoiceError as e:
+        logger.error("Voice transcription failed: %s", e)
+        raise HTTPException(status_code=502, detail="Could not transcribe the recording")
+    background.add_task(forget_transcript, transcript_id)
+    return {"text": text}
+
+
+@app.post("/api/voice/reply")
+def speak_last_reply(
+    background: BackgroundTasks,
+    x_pia_user: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    """
+    Pia's latest reply to this person, as MP3. It takes no text, so it can't be
+    used to make Pia's voice say anything Pia didn't.
+    """
+    require_voice()
+    user_id = resolve_chat_user(x_pia_user, authorization)["auth0_sub"]
+    history = db.get_conversation(user_id, "default") or []
+    reply = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
+    if not reply.strip():
+        raise HTTPException(status_code=404, detail="There is no reply to read out")
+    try:
+        audio, request_id = speak(reply)
+    except VoiceError as e:
+        logger.error("Reading a reply out failed: %s", e)
+        raise HTTPException(status_code=502, detail="Could not read the reply out")
+    background.add_task(forget_reply, request_id)
+    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"}, background=background)
 
 
 @app.get("/api/conversation/{user_id}/{conversation_id}")

@@ -121,6 +121,12 @@
                         autocomplete="off"
                         disabled
                     >
+                    <button id="micButton" type="button" class="btn-mic" aria-label="Speak your message" hidden>
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+                            <path d="M5 11a7 7 0 0 0 14 0M12 18v4"></path>
+                        </svg>
+                    </button>
                     <button id="sendButton" class="btn-send" disabled aria-label="Send message">
                         <span>Send</span>
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -128,6 +134,20 @@
                             <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
                         </svg>
                     </button>
+                </div>
+                <div class="voice-row">
+                    <button id="callButton" type="button" class="voice-action" hidden>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M5 3h4l2 5-2.5 1.5a11 11 0 0 0 6 6L16 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 5a2 2 0 0 1 2-2z"></path>
+                        </svg>
+                        Call Pia
+                    </button>
+                    <span id="voiceStatusText" role="status"></span>
+                    <button id="voiceTurn" type="button" class="voice-action" hidden></button>
+                    <button id="voiceCancel" type="button" class="voice-action" hidden>Cancel</button>
+                    <label id="readAloudOption" class="read-aloud" hidden>
+                        <input id="readAloud" type="checkbox" autocomplete="off"> Read replies aloud
+                    </label>
                 </div>
                 <div class="input-footer-note">
                     <span>Confidential Support &bull; National DV Hotline: <strong>1-800-799-7233</strong> (or text START to 88788)</span>
@@ -137,5 +157,6 @@
     </div>
 
     <script src="/static/script.js?v=10"></script>
+    <script src="/static/voice.js?v=1"></script>
 </body>
 </html>

@@ -42,6 +42,13 @@ class Config:
     # Rolling chat history persisted per user (MongoDB chats collection)
     CONVERSATION_MAX_MESSAGES = _int_env("CONVERSATION_MAX_MESSAGES", 15)
 
+    # Voice messages and calls, through ElevenLabs. No key turns them off.
+    ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
+    ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "").strip()
+    ELEVENLABS_LISTEN_MODEL = os.getenv("ELEVENLABS_LISTEN_MODEL", "scribe_v3").strip()
+    ELEVENLABS_SPEAK_MODEL = os.getenv("ELEVENLABS_SPEAK_MODEL", "eleven_v4_turbo").strip()
+    ELEVENLABS_ZERO_RETENTION = _env_flag("ELEVENLABS_ZERO_RETENTION")
+
     # MongoDB
     MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
     MONGODB_DB = os.getenv("MONGODB_DB", "creating_wings").strip()
@@ -142,6 +149,8 @@ class Config:
                     "AUTH0_DOMAIN is required (production or AUTH_OPTIONAL=0). "
                     "For local chat without Auth0, use ENVIRONMENT=development and AUTH_OPTIONAL=1 (default in dev)."
                 )
+        if cls.ELEVENLABS_API_KEY and not cls.ELEVENLABS_VOICE_ID:
+            raise ValueError("ELEVENLABS_VOICE_ID is required when ELEVENLABS_API_KEY is set")
         if cls.CONVERSATION_MAX_MESSAGES < 1:
             raise ValueError(
                 "CONVERSATION_MAX_MESSAGES must be a positive integer (check your .env)"

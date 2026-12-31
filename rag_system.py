@@ -5,6 +5,7 @@ from datetime import datetime
 import re
 
 from config import Config
+from language import ENGLISH, translate_fixed_reply
 
 logger = logging.getLogger(__name__)
 
@@ -290,11 +291,21 @@ Generate questions now:"""
         
         return None
     
+    def _fixed(self, text: str, language: str) -> str:
+        return translate_fixed_reply(text, language, lambda prompt: self.model.generate_content(prompt).text)
+
     def generate_response_stream(self, query: str, conversation_history: List[Dict] = None, 
                                  use_web_search: bool = False, web_search_results: str = "",
                                  user_metadata: Optional[Dict] = None,
-                                 risk_payload: Optional[Dict] = None) -> Generator[str, None, None]:
-        """Generate streaming response using RAG"""
+                                 risk_payload: Optional[Dict] = None,
+                                 language: str = ENGLISH,
+                                 spoken: bool = False) -> Generator[str, None, None]:
+        """
+        Generate streaming response using RAG.
+
+        `query` is in English; `language` is what the person used and gets the reply in.
+        `spoken` asks for a reply that works when heard on a voice call.
+        """
         # Check for immediate suicide/self-harm danger or immediate abuser-present emergency
         is_sensitive, sensitivity_type = self.detect_sensitive_content(query)
         
@@ -304,7 +315,7 @@ Generate questions now:"""
                 "or reach the **National Domestic Violence Hotline at 1-800-799-7233** (or text **START to 88788**), "
                 "or the **Suicide & Crisis Lifeline at 988**."
             )
-            for char in response_text:
+            for char in self._fixed(response_text, language):
                 yield char
             return
         
@@ -333,13 +344,13 @@ Generate questions now:"""
             
             if meaningful_questions:
                 redirect_response = self._generate_redirect_response(query, meaningful_questions)
-                for char in redirect_response:
+                for char in self._fixed(redirect_response, language):
                     yield char
                 return
             else:
                 # No previous questions, give a playful response anyway
                 playful_response = "Haha, that's an interesting question! 😄 I'm actually here to help with women's financial and health empowerment. Want to chat about **financial planning**, **investing**, **budgeting**, or **wellness** instead?"
-                for char in playful_response:
+                for char in self._fixed(playful_response, language):
                     yield char
                 return
         
@@ -405,6 +416,15 @@ Generate questions now:"""
                 f"{followup_instruction}\n"
             )
         
+        reply_rules = ""
+        if language != ENGLISH:
+            reply_rules += f"\n- Write the whole reply in {language}, including any follow-up question"
+        if spoken:
+            reply_rules += (
+                "\n- This is a voice call and the reply is read out loud: use two to four short spoken "
+                "sentences, with no markdown, lists, headings, links or emojis. This replaces the formatting rules above"
+            )
+
         # Build the enhanced prompt
         full_prompt = f"""{self.system_prompt}
 
@@ -428,7 +448,7 @@ Instructions:
 - If a DETERMINISTIC SAFETY & RISK ASSESSMENT follow-up question is provided above, ask ONLY that single question at the end of your reply
 - Otherwise, if you need more information, ask 1-2 specific clarifying questions
 - If information is not fully available, be honest and suggest next steps
-- Format for readability with proper line breaks
+- Format for readability with proper line breaks{reply_rules}
 
 Now provide your response:"""
         
@@ -451,16 +471,17 @@ Now provide your response:"""
         except Exception as e:
             logger.error("Error generating streaming response: %s", type(e).__name__)
             error_msg = "I apologize, but I encountered an error while processing your question. Please try again or rephrase your question."
-            for char in error_msg:
+            for char in self._fixed(error_msg, language):
                 yield char
     
     def generate_response(self, query: str, conversation_history: List[Dict] = None, 
                          use_web_search: bool = False, web_search_results: str = "",
                          user_metadata: Optional[Dict] = None,
-                         risk_payload: Optional[Dict] = None) -> Dict:
+                         risk_payload: Optional[Dict] = None,
+                         language: str = ENGLISH, spoken: bool = False) -> Dict:
         """Generate non-streaming response using RAG (for backwards compatibility)"""
         full_response = ""
-        for chunk in self.generate_response_stream(query, conversation_history, use_web_search, web_search_results, user_metadata, risk_payload=risk_payload):
+        for chunk in self.generate_response_stream(query, conversation_history, use_web_search, web_search_results, user_metadata, risk_payload=risk_payload, language=language, spoken=spoken):
             full_response += chunk
         
         # Check for escalation in the response
