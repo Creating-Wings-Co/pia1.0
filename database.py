@@ -28,11 +28,34 @@ _LONG_DIGITS_RE = re.compile(
     r"\b(?:\d[-\s.]?){12,19}\d\b",
 )
 
+# Public help lines, kept in saved chats so they can still be read and tapped later
+_HELP_LINES = (
+    "800-799-7233",  # National Domestic Violence Hotline
+    "800-787-3224",  # National Domestic Violence Hotline (TTY)
+    "800-656-4673",  # RAINN, sexual assault
+    "888-373-7888",  # National Human Trafficking Hotline
+    "800-388-2227",  # National Foundation for Credit Counseling
+)
+_HELP_LINE_RE = re.compile(
+    r"((?<!\d)(?:\+?1[-.\s\u2010-\u2013]?)?(?:"
+    + "|".join(
+        r"\(?{}\)?[-.\s\u2010-\u2013]{{1,2}}{}[-.\s\u2010-\u2013]{}".format(*n.split("-"))
+        for n in _HELP_LINES
+    )
+    + r")(?!\d))"
+)
+
 
 def _mask_pii_in_text(text: str) -> str:
-    """Redact common PII patterns in user/assistant message bodies before persistence."""
+    """Redact common PII patterns in message bodies before persistence, except help lines."""
     if not text or not isinstance(text, str):
         return text
+    # Splitting on a capturing group puts the help lines at the odd positions
+    parts = _HELP_LINE_RE.split(text)
+    return "".join(p if i % 2 else _mask_pii(p) for i, p in enumerate(parts))
+
+
+def _mask_pii(text: str) -> str:
     redacted = _EMAIL_RE.sub("[redacted]", text)
     redacted = _PHONE_RE.sub("[redacted]", redacted)
     redacted = _SSN_RE.sub("[redacted]", redacted)

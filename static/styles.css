@@ -773,6 +773,15 @@ body {
     line-height: 1.5;
 }
 
+/* Tap-to-call numbers */
+.phone-link {
+    color: inherit;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+}
+
 /* Scrollbar Styles */
 .chat-messages::-webkit-scrollbar {
     width: 6px;
