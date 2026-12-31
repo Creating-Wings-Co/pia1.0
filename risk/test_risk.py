@@ -2,12 +2,12 @@ import itertools
 import random
 
 try:
-    from .extractor import parse_llm_json, interpret_followup
+    from .extractor import has_risk_cues, parse_llm_json, interpret_followup
     from .risk_engine import (FACTORS, MAX_POINTS, Answer, Level, assess, is_resolved,
                               level_bounds, next_question)
     from .session import RiskSession
 except ImportError:
-    from extractor import parse_llm_json, interpret_followup
+    from extractor import has_risk_cues, parse_llm_json, interpret_followup
     from risk_engine import (FACTORS, MAX_POINTS, Answer, Level, assess, is_resolved,
                              level_bounds, next_question)
     from session import RiskSession
@@ -132,6 +132,38 @@ def test_interpret_followup():
     assert interpret_followup("yes", "isolation", None) == {"isolation": Y}
     assert interpret_followup("nope", "isolation", None) == {"isolation": N}
     assert interpret_followup("I'm not sure", "isolation", None) == {"isolation": U}
+
+
+def test_risk_cues_match_inflected_words():
+    for msg in ["I was strangled last night", "I was choked", "I got punched and kicked",
+                "I was threatened", "I'm being stalked", "I was raped", "I was beaten",
+                "I was stabbed", "I got thrown down the stairs", "I passed out",
+                "I'm being followed", "My ex-husband came back", "She attacked me"]:
+        assert has_risk_cues(msg), msg
+
+
+def test_risk_cues_skip_plain_finance_questions():
+    for msg in ["What is a 401k?", "How do I open a Roth IRA?", "Best wallet app for budgeting?",
+                "What is the standard tax deduction for 2025?", "How does compound interest work?"]:
+        assert not has_risk_cues(msg), msg
+
+
+def test_strangulation_disclosure_reaches_high():
+    msg = "I was strangled last night"
+    t = RiskSession(FakeExtractor({msg: {"strangulation": Y}})).process_message(msg)
+    assert t.assessment.final_level == Level.HIGH
+
+
+def test_disclosure_in_followup_is_not_lost():
+    # short reply that isn't yes/no
+    ex = FakeExtractor({"he strangled me": {"strangulation": Y}})
+    assert interpret_followup("he strangled me", "isolation", ex) == {"strangulation": Y}
+    # opens like a skip / a no, then discloses
+    for msg in ["not sure if it counts but he grabbed my throat", "no, well, he choked me once"]:
+        ex = FakeExtractor({msg: {"strangulation": Y}})
+        assert interpret_followup(msg, "strangulation", ex) == {"strangulation": Y}
+    # a plain no stays a no
+    assert interpret_followup("no he never did that", "strangulation", FakeExtractor({})) == {"strangulation": N}
 
 
 if __name__ == "__main__":

@@ -886,13 +886,16 @@ function showEscalationNotice(escalationType) {
     const noticeEl = document.getElementById('escalationNotice');
     const noticeP = noticeEl.querySelector('p');
     
+    // No one is notified when this notice appears, so never say the message was
+    // escalated or that someone will follow up. Point to help she can reach herself.
     const messages = {
-        'DANGER': '<strong>Immediate Safety Concern</strong><br>Your message has been escalated for immediate safety concerns. Please contact <strong>911</strong> or the <strong>National Suicide Prevention Lifeline at 988</strong> if you need immediate help.',
-        'ABUSE': '<strong>Support Available</strong><br>Your message has been escalated. Please contact the <strong>National Domestic Violence Hotline at 1-800-799-7233</strong> for confidential support and resources.',
-        'SENSITIVE': '<strong>Expert Support</strong><br>Your question has been escalated to ensure you get the best support. A specialist will contact you shortly.'
+        'DANGER': '<strong>Get help now</strong><br>If you are in danger, call <strong>911</strong> if it is safe to do so. For thoughts of suicide or self-harm, call or text <strong>988</strong>. For abuse, call the <strong>National Domestic Violence Hotline at 1-800-799-7233</strong> or text <strong>START to 88788</strong>.',
+        'ABUSE': '<strong>Support is available 24/7</strong><br>For free, confidential support, call the <strong>National Domestic Violence Hotline at 1-800-799-7233</strong> or text <strong>START to 88788</strong>. If you are in danger right now, call <strong>911</strong>.',
+        'SENSITIVE': '<strong>Talk to a person</strong><br>For help with bills, housing or food, call <strong>211</strong>. For debt or bankruptcy questions, call the nonprofit <strong>National Foundation for Credit Counseling at 1-800-388-2227</strong>.'
     };
+    const fallback = '<strong>Support is available</strong><br>If you are in danger, call <strong>911</strong>. For emotional crisis support, call or text <strong>988</strong>. For help with bills, housing or food, call <strong>211</strong>.';
     
-    noticeP.innerHTML = messages[escalationType] || 'Your question has been escalated to a human expert. They will contact you shortly.';
+    noticeP.innerHTML = messages[escalationType] || fallback;
     noticeEl.style.display = 'block';
 }
 
