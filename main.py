@@ -200,7 +200,7 @@ async def root():
     html = html.replace("</head>", f"{config_script}\n</head>")
 
     # Version these by content so browsers never pair a new server with old files
-    for name in ("script.js", "voice.js", "styles.css"):
+    for name in ("script.js", "voice.js", "phone-links.js", "styles.css"):
         with open(os.path.join(os.path.dirname(__file__), "static", name), "rb") as f:
             version = hashlib.sha256(f.read()).hexdigest()[:12]
         html = re.sub(rf"{re.escape(name)}\?v=\w+", f"{name}?v={version}", html)
