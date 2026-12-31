@@ -256,7 +256,7 @@ CWMVP/
 - Reads registration data from `sessionStorage`
 - Merges Auth0 user data with registration metadata
 - Sends user data to FastAPI `/api/auth/callback` endpoint
-- Redirects to FastAPI chatbot with `userId` parameter
+- Redirects to the FastAPI chatbot, passing the access token in the URL fragment
 - Cleans up session storage after processing
 
 #### `frontend/src/config/auth0.js`
@@ -326,7 +326,7 @@ CWMVP/
 7. `Callback.js` merges Auth0 data with registration data
 8. Sends to FastAPI `/api/auth/callback`
 9. FastAPI creates/updates user in database
-10. Redirects to FastAPI chatbot with `userId`
+10. Redirects to FastAPI chatbot
 
 ### Login Flow
 1. User visits `/login` → Clicks "Sign in with Google"
@@ -334,13 +334,13 @@ CWMVP/
 3. Redirects to `/callback`
 4. `Callback.js` sends user data to FastAPI
 5. FastAPI creates/updates user in database
-6. Redirects to FastAPI chatbot with `userId`
+6. Redirects to FastAPI chatbot
 
 ### Chat Flow
 1. User lands on FastAPI chatbot (`/`)
-2. `script.js` checks for `userId` in URL or localStorage
-3. If `userId` present → Loads user profile and enables chat
-4. If not → Shows login modal
+2. `script.js` looks for an access token (handed over by the login site, or saved earlier)
+3. If the token is accepted → Loads user profile and enables chat
+4. If not → Sends the user to the login site
 5. User sends message → `script.js` calls `/api/chat/stream`
 6. FastAPI uses RAG system to generate response
 7. Response streams back to user in real-time
@@ -352,7 +352,10 @@ CWMVP/
 - **Flow**: OAuth 2.0 Authorization Code Flow
 - **Token Storage**: Browser localStorage
 - **User Storage**: SQLite database with Auth0 subject ID
-- **Session Management**: userId stored in localStorage
+- **Session Management**: every request sends the Auth0 access token; a user can only reach their own data
+- **Email**: read from Auth0, never from the client. A profile is only linked by email if Auth0 verified it
+- **Guests**: `POST /api/user/anonymous` returns a random id that acts as the guest's credential. Treat it as a secret
+- **Deploying**: deploy the login site (`Frontend-1`) before the chat server, since the chat page relies on its token hand-off
 
 ## 💾 Data Storage
 

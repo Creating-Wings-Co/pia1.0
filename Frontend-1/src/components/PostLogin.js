@@ -27,6 +27,20 @@ const API_BASE = process.env.REACT_APP_API_BASE_URL;
 // this is where your chatbot is hosted
 const CHATBOT_URL = process.env.REACT_APP_CHATBOT_URL;
 
+// The chat page sends users here with a one-time chat_state value when it needs a
+// token. The token goes back in the URL fragment, which is never sent to a server,
+// together with chat_state so the chat page knows it asked for it.
+// Without chat_state (a sign-in that started on this site) the chat page is opened
+// first and will send the user straight back here to collect the token.
+function buildChatUrl(token, userId) {
+  const chatState = new URLSearchParams(window.location.search).get("chat_state");
+  if (chatState && /^[0-9a-f]{32}$/.test(chatState)) {
+    const fragment = new URLSearchParams({ token, state: chatState });
+    return `${CHATBOT_URL}/#${fragment}`;
+  }
+  return `${CHATBOT_URL}/?userId=${encodeURIComponent(userId)}`;
+}
+
 // PostLogin component that runs after user logs in
 export default function PostLogin() {
   const { isAuthenticated, isLoading, getAccessTokenSilently, logout } = useAuth0();
@@ -77,7 +91,7 @@ export default function PostLogin() {
         // If profile fetch is successful, parse the profile data
         const profile = await profileRes.json();
         localStorage.setItem("userId", String(profile.user_id));                                       //COULD BE SECURITY RISK
-        window.location.href = `${CHATBOT_URL}/?userId=${encodeURIComponent(profile.user_id)}`;
+        window.location.replace(buildChatUrl(token, profile.user_id));
       } catch (err) {
         console.error("Post-login failed:", err);
         logout({ logoutParams: { returnTo: window.location.origin } });

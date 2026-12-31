@@ -1,15 +1,17 @@
 from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse
-from pydantic import BaseModel, EmailStr
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel
 from typing import List, Optional, Dict
 import uuid
+import hashlib
 import logging
 import json
 import os
+import re
+import secrets
 from datetime import datetime
-from urllib.parse import quote
 import sys
 
 from config import Config
@@ -22,12 +24,12 @@ except ValueError as e:
 
 Config.configure_logging()
 
-from database import Database
+from database import Database, EmailInUseError
 from vector_store import VectorStore
 from rag_system import RAGSystem
 from web_search import WebSearchService
 from risk import LLMExtractor, RiskSession, gemini_complete, Level
-from auth0_utils import get_current_user, verify_token, delete_auth0_user
+from auth0_utils import get_current_user, get_verified_profile, delete_auth0_user
 
 logger = logging.getLogger(__name__)
 
@@ -96,11 +98,6 @@ class ChatResponse(BaseModel):
     risk_assessment: Optional[Dict] = None
 
 
-class UserRegistration(BaseModel):
-    name: str
-    email: EmailStr
-
-
 class Auth0UserInfo(BaseModel):
     sub: str  # Auth0 user ID
     name: str
@@ -142,25 +139,41 @@ async def get_user_from_token(authorization: Optional[str] = Header(None)):
         )
     return get_current_user(authorization)
 
-# Dependency that allows optional token (for fallback when no token available)
-async def get_user_optional_token(
+# Guest ids are random values minted by POST /api/user/anonymous. A guest has no
+# Auth0 account, so the id itself is the guest's credential. Every other id
+# belongs to a signed-in user and needs that user's token.
+GUEST_ID_PREFIX = "anonymous_"
+_GUEST_ID_RE = re.compile(r"anonymous_(?:[0-9a-f]{12}|[0-9a-f]{32})")
+
+
+def is_guest_id(user_id: str) -> bool:
+    return bool(_GUEST_ID_RE.fullmatch(user_id or ""))
+
+
+def load_user_or_404(user_id: str) -> Dict:
+    db_user = db.get_user(user_id)
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return db_user
+
+
+def require_user_access(
+    user_id: str,
     authorization: Optional[str] = Header(None),
-    request: Optional[ChatRequest] = None
-):
-    """Dependency that works with or without token - for fallback authentication"""
-    if authorization:
-        # Try to verify token
-        try:
-            user_info = get_current_user(authorization)
-            return user_info
-        except HTTPException:
-            # Token invalid, fall through to userId check
-            pass
-    
-    # No token or token invalid - allow if userId is provided and valid
-    # This is for the fallback case when token isn't available
-    # In production, you might want to add additional security here
-    return None  # Will be handled in the endpoint
+) -> Dict:
+    """Dependency for /{user_id} routes: only that user (or that guest) may proceed."""
+    if not is_guest_id(user_id):
+        token_user = get_current_user(authorization)
+        if token_user.get("sub") != user_id:
+            raise HTTPException(status_code=403, detail="Access denied")
+    return load_user_or_404(user_id)
+
+
+def resolve_chat_user(request: ChatRequest, authorization: Optional[str]) -> Dict:
+    """The user a chat message belongs to: the token's user, or a guest without a token."""
+    if not authorization and is_guest_id(request.user_id):
+        return load_user_or_404(request.user_id)
+    return load_user_or_404(get_current_user(authorization).get("sub"))
 
 
 # API Endpoints
@@ -181,6 +194,12 @@ async def root():
         + ";</script>"
     )
     html = html.replace("</head>", f"{config_script}\n</head>")
+
+    # Version the script by its content so browsers never pair a new server with an old script
+    script_path = os.path.join(os.path.dirname(__file__), "static", "script.js")
+    with open(script_path, "rb") as f:
+        script_version = hashlib.sha256(f.read()).hexdigest()[:12]
+    html = re.sub(r"script\.js\?v=\w+", f"script.js?v={script_version}", html)
 
     return HTMLResponse(
         html,
@@ -211,96 +230,50 @@ async def public_config():
     }
 
 
-@app.get("/api/auth/callback")
-async def auth_callback_get(
-    sub: Optional[str] = None,
-    name: Optional[str] = None,
-    email: Optional[str] = None,
-    income_range: Optional[str] = None,
-    employment_status: Optional[str] = None,
-    marital_status: Optional[str] = None,
-    education: Optional[str] = None,
-    location: Optional[str] = None,
-    isRegistration: Optional[str] = None
-):
-    """
-    Handle Auth0 callback via GET (workaround for HTTPS → HTTP mixed content)
-    Redirects to chatbot with userId after saving user
-    """
-    if not sub or not name or not email:
-        raise HTTPException(status_code=400, detail="Missing required user information")
-
-    # Create or update user
-    if not Config.is_production():
-        logger.info("Auth callback (GET): user upsert for sub=%s", sub)
-    user_id = db.create_or_update_user_from_auth0(
-        auth0_sub=sub,
-        name=name,
-        email=email,
-        income_range=income_range if income_range else None,
-        employment_status=employment_status if employment_status else None,
-        marital_status=marital_status if marital_status else None,
-        education=education if education else None,
-        location=location if location else None,
-        accepted_terms=True,
-        is_18_or_older=True,
-    )
-    
-    if not user_id:
-        raise HTTPException(status_code=500, detail="Failed to create/update user")
-    
-    # Redirect to chatbot with userId
-    return RedirectResponse(url=f"/?userId={quote(user_id, safe='')}", status_code=302)
-
-
 @app.post("/api/auth/callback")
-async def auth_callback(user_info: Auth0UserInfo, authorization: Optional[str] = Header(None)):
+def auth_callback(user_info: Auth0UserInfo, authorization: Optional[str] = Header(None)):
     """
-    Handle Auth0 callback - create/update user and return user_id
-    
-    This endpoint is called after successful Auth0 login
-    Can work with or without token (for fallback when token not available)
+    Create or update the signed-in user's profile and return their user_id.
+
+    Identity (sub and email) comes from Auth0, never from the request body.
     """
-    # Verify token if provided
-    if authorization:
-        try:
-            token_user = get_current_user(authorization)
-            # Use token user info if available, otherwise use body
-            auth0_sub = token_user.get("sub") or user_info.sub
-            name = token_user.get("name") or user_info.name
-            email = token_user.get("email") or user_info.email
-        except HTTPException:
-            # Token verification failed, use body info
-            auth0_sub = user_info.sub
-            name = user_info.name
-            email = user_info.email
+    auth0_sub = get_current_user(authorization).get("sub")
+    if not auth0_sub:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    existing = db.get_user_by_auth0_sub(auth0_sub)
+    if existing:
+        email, email_verified = existing["email"], False
     else:
-        # No token provided - use body info directly (trusted source from Next.js)
-        auth0_sub = user_info.sub
-        name = user_info.name
-        email = user_info.email
-    
-    # Create or update user in database.
+        profile = get_verified_profile(authorization, auth0_sub)
+        email, email_verified = profile["email"], profile["email_verified"]
+
     if not Config.is_production():
         logger.info("Auth callback (POST): user upsert for auth0_sub=%s", auth0_sub)
-    user_id = db.create_or_update_user_from_auth0(
-        auth0_sub=auth0_sub,
-        name=name,
-        email=email,
-        income_range=user_info.income_range,
-        employment_status=user_info.employment_status,
-        marital_status=user_info.marital_status,
-        education=user_info.education,
-        location=user_info.location,
-        accepted_terms=user_info.acceptedTerms,
-        is_18_or_older=user_info.is18OrOlder,
-    )
-    
+    try:
+        user_id = db.create_or_update_user_from_auth0(
+            auth0_sub=auth0_sub,
+            name=user_info.name,
+            email=email,
+            income_range=user_info.income_range,
+            employment_status=user_info.employment_status,
+            marital_status=user_info.marital_status,
+            education=user_info.education,
+            location=user_info.location,
+            accepted_terms=user_info.acceptedTerms,
+            is_18_or_older=user_info.is18OrOlder,
+            email_verified=email_verified,
+        )
+    except EmailInUseError:
+        raise HTTPException(
+            status_code=409,
+            detail="This email could not be used. Verify your email address, then sign in again.",
+        )
+
     if not user_id:
         logger.error(
-            "Auth callback (POST): database upsert failed for auth0_sub=%s email=%s",
+            "Auth callback (POST): database upsert failed for auth0_sub=%s",
             auth0_sub,
-            email,
         )
         raise HTTPException(
             status_code=500,
@@ -364,6 +337,7 @@ async def delete_current_user(user: Dict = Depends(get_user_from_token)):
         db.delete_user(auth0_sub)
     except Exception:
         raise HTTPException(status_code=500, detail="Failed to delete account")
+    risk_sessions.pop(auth0_sub, None)
 
     # Remove the Auth0 (Google-linked) identity too, if Management API credentials are set
     auth0_deleted = delete_auth0_user(auth0_sub)
@@ -375,12 +349,8 @@ async def delete_current_user(user: Dict = Depends(get_user_from_token)):
 
 
 @app.get("/api/user/{user_id}")
-async def get_user_by_id(user_id: str):
-    """Get user info by ID (for chatbot display)"""
-    db_user = db.get_user(user_id)
-    if not db_user:
-        raise HTTPException(status_code=404, detail="User not found")
-    
+async def get_user_by_id(db_user: Dict = Depends(require_user_access)):
+    """Get the caller's own user info (for chatbot display)"""
     return {
         "user_id": db_user['auth0_sub'],
         "name": db_user.get('fullName') or "",
@@ -392,7 +362,7 @@ async def get_user_by_id(user_id: str):
 async def create_anonymous_user():
     """Create an anonymous user for direct backend access"""
     # Create anonymous user with default values
-    anonymous_sub = f"anonymous_{uuid.uuid4().hex[:12]}"
+    anonymous_sub = f"{GUEST_ID_PREFIX}{secrets.token_hex(16)}"
     user_id = db.create_or_update_user_from_auth0(
         auth0_sub=anonymous_sub,
         name="Guest User",
@@ -417,55 +387,14 @@ async def create_anonymous_user():
     )
 
 
-@app.post("/api/register", response_model=UserResponse)
-async def register_user(user_data: UserRegistration):
-    """Register a new user (legacy endpoint - kept for backwards compatibility)"""
-    # Check if user already exists
-    existing_user = db.get_user_by_email(user_data.email)
-    if existing_user:
-        raise HTTPException(status_code=400, detail="User with this email already exists")
-    
-    user_id = db.create_user(user_data.name, user_data.email)
-    if not user_id:
-        raise HTTPException(status_code=500, detail="Failed to create user")
-    
-    user = db.get_user(user_id)
-    
-    return UserResponse(
-        user_id=user_id,
-        name=user.get('fullName') or "",
-        email=user['email'],
-    )
-
-
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
     authorization: Optional[str] = Header(None)
 ):
-    """Handle chat messages - works with or without Auth0 token"""
-    user_id = None
-    
-    # Try to get user from token if available
-    if authorization:
-        try:
-            user_info = get_current_user(authorization)
-            auth0_sub = user_info.get("sub")
-            db_user = db.get_user_by_auth0_sub(auth0_sub)
-            if db_user:
-                user_id = db_user["auth0_sub"]
-        except HTTPException:
-            # Token invalid, fall through to userId check
-            pass
-    
-    # If no token or token invalid, use userId from request (fallback mode)
-    if not user_id:
-        user_id = request.user_id
-        if not user_id:
-            raise HTTPException(status_code=400, detail="Invalid user_id")
-        db_user = db.get_user(user_id)
-        if not db_user:
-            raise HTTPException(status_code=404, detail="User not found")
+    """Handle chat messages for the signed-in user or a guest"""
+    db_user = resolve_chat_user(request, authorization)
+    user_id = db_user["auth0_sub"]
     
     conversation_id = request.conversation_id or str(uuid.uuid4())
     
@@ -619,33 +548,8 @@ async def chat_stream(
     request: ChatRequest,
     authorization: Optional[str] = Header(None)
 ):
-    """Handle streaming chat - works with or without Auth0 token"""
-    user_id = None
-    
-    # Try to get user from token if available
-    if authorization:
-        try:
-            user_info = get_current_user(authorization)
-            auth0_sub = user_info.get("sub")
-            db_user = db.get_user_by_auth0_sub(auth0_sub)
-            if db_user:
-                user_id = db_user["auth0_sub"]
-        except HTTPException:
-            # Token invalid, fall through to userId check
-            pass
-    
-    # If no token or token invalid, use userId from request (fallback mode)
-    if not user_id:
-        user_id = request.user_id
-        if not user_id:
-            raise HTTPException(status_code=400, detail="Invalid user_id")
-        db_user = db.get_user(user_id)
-        if not db_user:
-            raise HTTPException(status_code=404, detail="User not found")
-    
-    # Get user metadata if not already retrieved
-    if not db_user:
-        db_user = db.get_user(user_id)
+    """Handle streaming chat for the signed-in user or a guest"""
+    user_id = resolve_chat_user(request, authorization)["auth0_sub"]
     
     conversation_id = request.conversation_id or str(uuid.uuid4())
     
@@ -661,14 +565,8 @@ async def chat_stream(
 
 
 @app.get("/api/conversation/{user_id}/{conversation_id}")
-async def get_conversation(user_id: str, conversation_id: str, user: Dict = Depends(get_user_from_token)):
+async def get_conversation(user_id: str, conversation_id: str, _: Dict = Depends(require_user_access)):
     """Get conversation history"""
-    auth0_sub = user.get("sub")
-    db_user = db.get_user_by_auth0_sub(auth0_sub)
-    
-    if not db_user or db_user["auth0_sub"] != user_id:
-        raise HTTPException(status_code=403, detail="Access denied")
-
     conversation = db.get_conversation(user_id, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -676,28 +574,22 @@ async def get_conversation(user_id: str, conversation_id: str, user: Dict = Depe
 
 
 @app.delete("/api/conversation/{user_id}/{conversation_id}")
-async def delete_conversation(user_id: str, conversation_id: str, user: Dict = Depends(get_user_from_token)):
+async def delete_conversation(user_id: str, conversation_id: str, _: Dict = Depends(require_user_access)):
     """Delete a conversation"""
-    auth0_sub = user.get("sub")
-    db_user = db.get_user_by_auth0_sub(auth0_sub)
-    
-    if not db_user or db_user["auth0_sub"] != user_id:
-        raise HTTPException(status_code=403, detail="Access denied")
-
     db.clear_conversation(user_id, conversation_id)
     risk_sessions.pop(user_id, None)
     return {"message": "Conversation deleted"}
 
 
 @app.get("/api/risk/{user_id}")
-async def get_user_risk_status(user_id: str):
+async def get_user_risk_status(user_id: str, _: Dict = Depends(require_user_access)):
     """Get current deterministic risk assessment state for a user"""
     session = get_or_create_risk_session(user_id)
     return session.to_payload()
 
 
 @app.post("/api/risk/{user_id}/reset")
-async def reset_user_risk_status(user_id: str):
+async def reset_user_risk_status(user_id: str, _: Dict = Depends(require_user_access)):
     """Reset the deterministic risk assessment state for a user"""
     risk_sessions[user_id] = RiskSession(extractor=risk_extractor)
     db.store_risk_state(user_id, risk_sessions[user_id].to_persisted())
@@ -705,7 +597,7 @@ async def reset_user_risk_status(user_id: str):
 
 
 @app.get("/api/conversation/{user_id}")
-async def get_latest_user_conversation(user_id: str):
+async def get_latest_user_conversation(user_id: str, _: Dict = Depends(require_user_access)):
     """Get conversation history for a user to restore chat memory on page load"""
     conversation = db.get_conversation(user_id, "default") or []
     return {"conversation": conversation}

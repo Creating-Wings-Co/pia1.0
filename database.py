@@ -40,6 +40,10 @@ def _mask_pii_in_text(text: str) -> str:
     return redacted
 
 
+class EmailInUseError(Exception):
+    """The email belongs to another account and the caller hasn't proved they own it."""
+
+
 class _InMemoryCollection:
     """Fallback local JSON-persisted Mongo-like collection when Atlas IP whitelist blocks local dev."""
 
@@ -214,41 +218,11 @@ class Database:
         result = {k: v for k, v in doc.items() if k != "_id"}
         return result
 
-    def create_user(self, name: str, email: str) -> Optional[str]:
-        try:
-            auth0_sub = f"legacy:{email}"
-            self.users.insert_one({
-                "auth0_sub": auth0_sub,
-                "email": email,
-                "fullName": name,
-                "location": "Unknown, Unknown",
-                "maritalStatus": None,
-                "householdIncomeRange": None,
-                "educationLevel": None,
-                "employmentStatus": None,
-                "acceptedTerms": True,
-                "is18OrOlder": True,
-            })
-            return auth0_sub
-        except DuplicateKeyError:
-            logger.error("User create failed: duplicate email or auth0_sub")
-            return None
-        except Exception as e:
-            logger.error("Error creating user: %s", type(e).__name__)
-            return None
-
     def get_user(self, user_id: str) -> Optional[Dict]:
         try:
             return self.get_user_by_auth0_sub(user_id)
         except Exception as e:
             logger.error("Error getting user: %s", type(e).__name__)
-            return None
-
-    def get_user_by_email(self, email: str) -> Optional[Dict]:
-        try:
-            return self._serialize_user(self.users.find_one({"email": email}))
-        except Exception as e:
-            logger.error("Error getting user by email: %s", type(e).__name__)
             return None
 
     def _to_chat_schema_messages(self, messages: List[Dict]) -> List[Dict]:
@@ -367,16 +341,25 @@ class Database:
             logger.error("Error cleaning up conversations: %s", type(e).__name__)
             return 0
 
-    def _find_user_for_auth0(self, auth0_sub: str, email: str) -> Optional[Dict]:
-        """Match by Auth0 subject first, then email (case-insensitive)."""
+    def _find_user_for_auth0(
+        self, auth0_sub: str, email: str, email_verified: bool
+    ) -> Optional[Dict]:
+        """
+        Match by Auth0 subject first, then email (case-insensitive).
+
+        An account found by email is only returned when Auth0 verified that email.
+        """
         existing = self.users.find_one({"auth0_sub": auth0_sub})
         if existing:
             return existing
         if not email:
             return None
-        return self.users.find_one(
+        by_email = self.users.find_one(
             {"email": {"$regex": f"^{re.escape(email.strip())}$", "$options": "i"}}
         )
+        if by_email and not email_verified:
+            raise EmailInUseError()
+        return by_email
 
     def create_or_update_user_from_auth0(
         self,
@@ -390,6 +373,7 @@ class Database:
         location: Optional[str] = None,
         accepted_terms: bool = True,
         is_18_or_older: bool = True,
+        email_verified: bool = False,
     ) -> Optional[str]:
         updates = {
             "auth0_sub": auth0_sub,
@@ -414,28 +398,25 @@ class Database:
             return auth0_sub
 
         try:
-            existing = self._find_user_for_auth0(auth0_sub, email)
+            existing = self._find_user_for_auth0(auth0_sub, email, email_verified)
             if existing:
                 return _upsert_existing(existing)
 
             self.users.insert_one(updates)
             return auth0_sub
+        except EmailInUseError:
+            raise
         except DuplicateKeyError:
             logger.warning(
-                "Auth0 user insert duplicate key; retrying upsert for sub=%s email=%s",
+                "Auth0 user insert duplicate key; retrying upsert for sub=%s",
                 auth0_sub,
-                email,
             )
             try:
-                existing = self._find_user_for_auth0(auth0_sub, email)
+                existing = self._find_user_for_auth0(auth0_sub, email, email_verified)
                 if existing:
                     return _upsert_existing(existing)
-                # Last resort: another doc may own this email or auth0_sub
-                existing = self.users.find_one(
-                    {"$or": [{"auth0_sub": auth0_sub}, {"email": updates["email"]}]}
-                )
-                if existing:
-                    return _upsert_existing(existing)
+            except EmailInUseError:
+                raise
             except Exception as retry_err:
                 logger.error(
                     "Auth0 user upsert retry failed: %s: %s",

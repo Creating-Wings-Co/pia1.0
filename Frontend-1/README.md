@@ -13,7 +13,7 @@ React frontend for Creating Wings authentication and registration, integrated wi
   - terms acceptance
   - age confirmation (18+)
   - location format (`City, State`)
-- Submits profile data to backend registration API (`POST /api/register`)
+- Submits profile data to backend registration API (`POST /api/auth/callback`)
 
 ## Tech Stack
 
@@ -65,7 +65,7 @@ This frontend expects the backend to provide:
     - `/auth/login?connection=google-oauth2&returnTo=/post-login`
 - `GET /post-login`
   - backend decides whether user is existing/new and redirects accordingly
-- `POST /api/register`
+- `POST /api/auth/callback`
   - receives registration JSON and stores/upserts the user
 
 ### Registration Payload Sent
@@ -101,7 +101,7 @@ Runs at `http://localhost:3000`.
 4. Backend `/post-login` redirects:
    - existing user -> home site
    - new user -> frontend `/register?email=...&fullName=...`
-5. Registration page submits profile data to `${REACT_APP_AUTH_BACKEND_URL}/api/register`.
+5. Registration page submits profile data to `${REACT_APP_AUTH_BACKEND_URL}/api/auth/callback`.
 6. On success, user is redirected to `https://www.creatingwings.org/`.
 
 ## Validation Rules
@@ -121,7 +121,7 @@ Runs at `http://localhost:3000`.
 ## Deployment Notes
 
 - Set `REACT_APP_AUTH_BACKEND_URL` to your deployed backend URL.
-- Ensure backend CORS allows this frontend origin for `/api/register`.
+- Ensure backend CORS allows this frontend origin for `/api/auth/callback`.
 - Ensure Auth0 app settings include correct callback/logout/web origins via backend config.
 - If deploying under a subpath/domain, verify static assets like `/logo.png` resolve correctly.
 

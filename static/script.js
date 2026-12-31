@@ -53,120 +53,7 @@ function getFrontendUrl() {
 // Initialize on page load
 document.addEventListener('DOMContentLoaded', async () => {
     await initFrontendUrl();
-    console.log('🚀 DOM Content Loaded');
-    console.log('🔗 Frontend URL:', getFrontendUrl());
-    console.log('📍 Current URL:', window.location.href);
-    console.log('📍 Current search params:', window.location.search);
-    
-    // Check for Auth0 callback (token, userId, or user info in URL)
-    const urlParams = new URLSearchParams(window.location.search);
-    const token = urlParams.get('token');
-    const userIdParam = urlParams.get('userId');
-    const userParam = urlParams.get('user');
-    
-    console.log('🔍 URL Parameters found:');
-    console.log('  - token:', token ? 'YES (length: ' + token.length + ')' : 'NO');
-    console.log('  - userId:', userIdParam || 'NO');
-    console.log('  - user:', userParam ? 'YES' : 'NO');
-    
-    if (userIdParam) {
-        console.log('✅✅✅ UserId found in URL:', userIdParam);
-        // User is authenticated - keep modal hidden
-        
-        // Clear redirect flag since we successfully got userId
-        sessionStorage.removeItem('redirectingToAuth');
-        
-        // UserId is the Auth0 subject, e.g. auth0|abc123.
-        userId = userIdParam;
-        if (!userId) {
-            console.error('❌ Invalid userId:', userIdParam);
-            // Redirect to frontend for authentication
-            console.log('❌ Invalid userId - redirecting to frontend');
-            redirectToFrontend();
-            return;
-        }
-        console.log('✅ UserId parsed:', userId);
-        localStorage.setItem('userId', userId);
-        console.log('✅ UserId stored in localStorage:', userId);
-        
-        // Clean URL immediately to prevent re-reading
-        const cleanUrl = window.location.pathname;
-        window.history.replaceState({}, document.title, cleanUrl);
-        console.log('✅ URL cleaned, new URL:', cleanUrl);
-        
-        // Small delay to ensure DOM is ready, then load profile and enable chat
-        setTimeout(() => {
-            console.log('✅ Loading user profile and enabling chat...');
-            loadUserProfile(userId);
-            console.log('✅✅✅ Profile loading initiated!');
-        }, 100);
-    } else if (token) {
-        console.log('Token found in URL, length:', token.length);
-        // Token passed from Auth0 callback - user is authenticated
-        authToken = decodeURIComponent(token); // Decode in case it was encoded
-        localStorage.setItem('authToken', authToken);
-        console.log('Token stored, calling initializeUser...');
-        // Clean URL
-        window.history.replaceState({}, document.title, window.location.pathname);
-        initializeUser();
-    } else if (userParam) {
-        console.log('User info found in URL, creating session...');
-        // User info passed (fallback when token not available) - user is authenticated
-        try {
-            const userInfo = JSON.parse(decodeURIComponent(userParam));
-            console.log('User info:', userInfo);
-            // Call FastAPI to create user and get a session
-            createUserSession(userInfo);
-        } catch (e) {
-            console.error('Error parsing user info:', e);
-            // Redirect to frontend for authentication
-            console.log('❌ Error parsing user info - redirecting to frontend');
-            redirectToFrontend();
-        }
-        // Clean URL
-        window.history.replaceState({}, document.title, window.location.pathname);
-    } else {
-        console.log('No token, userId, or user in URL, checking localStorage and sessionStorage...');
-        // Check sessionStorage first (from frontend redirect)
-        const sessionUserId = sessionStorage.getItem('auth_userId');
-        if (sessionUserId) {
-            console.log('✅ UserId found in sessionStorage:', sessionUserId);
-            userId = sessionUserId;
-            sessionStorage.removeItem('auth_userId'); // Clean up
-            if (userId) {
-                localStorage.setItem('userId', userId);
-                loadUserProfile(userId);
-                return;
-            }
-        }
-        
-        // Check if already logged in
-        const storedUserId = localStorage.getItem('userId');
-        if (storedUserId) {
-            console.log('✅ UserId found in localStorage:', storedUserId);
-            userId = storedUserId;
-            if (!userId) {
-                console.error('❌ Invalid userId in localStorage:', storedUserId);
-                localStorage.removeItem('userId');
-                redirectToFrontend();
-            } else {
-                // User is authenticated - load profile and enable chat
-                loadUserProfile(userId);
-            }
-        } else {
-            authToken = localStorage.getItem('authToken');
-            if (authToken) {
-                console.log('Token found in localStorage, calling initializeUser...');
-                // User has token - initialize user session
-                initializeUser();
-            } else {
-                // No authentication - redirect to frontend
-                console.log('❌ No authentication found - authentication required');
-                console.log('💡 Please sign in through the frontend application');
-                redirectToFrontend();
-            }
-        }
-    }
+    startSession();
     
     // Chat input handler
     const chatInput = document.getElementById('chatInput');
@@ -198,7 +85,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (!userId) return;
             try {
                 const res = await fetch(`${API_BASE}/api/risk/${encodeURIComponent(userId)}/reset`, {
-                    method: 'POST'
+                    method: 'POST',
+                    headers: authHeaders()
                 });
                 if (res.ok) {
                     const payload = await res.json();
@@ -211,220 +99,176 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 });
 
-// Backend requires authentication in production; in dev (authOptional), auto-create anonymous guest session
-async function redirectToFrontend() {
-    const isAuthOptional =
+// --- Sign-in ---------------------------------------------------------------
+//
+// The login site hands this page the user's access token in the URL fragment,
+// which browsers never send to a server. To make sure the token belongs to the
+// person at this browser, and not to whoever sent them a link, the page only
+// accepts one that comes back with the random value it generated itself.
+
+const SIGN_IN_STATE_KEY = 'signInState';
+const SIGN_IN_ATTEMPTS_KEY = 'signInAttempts';
+const MAX_SIGN_IN_ATTEMPTS = 3;
+const GUEST_ID_PREFIX = 'anonymous_';
+
+function authHeaders() {
+    return authToken ? { 'Authorization': `Bearer ${authToken}` } : {};
+}
+
+function clearSession() {
+    authToken = null;
+    userId = null;
+    conversationId = null;
+    localStorage.removeItem('authToken');
+    localStorage.removeItem('userId');
+}
+
+function isGuestAllowed() {
+    return Boolean(
         (window.__PIA_CONFIG__ && window.__PIA_CONFIG__.authOptional) ||
         window.location.hostname === '127.0.0.1' ||
-        window.location.hostname === 'localhost';
-
-    if (isAuthOptional) {
-        console.log('🛠️ Dev mode (authOptional): auto-creating guest session on backend...');
-        try {
-            const res = await fetch(`${API_BASE}/api/user/anonymous`, { method: 'POST' });
-            if (res.ok) {
-                const userData = await res.json();
-                userId = userData.user_id;
-                localStorage.setItem('userId', userId);
-                displayUserProfile(userData);
-                updateWelcomeMessage(userData.name);
-                enableChat();
-                return;
-            }
-        } catch (err) {
-            console.error('Could not create dev guest session:', err);
-        }
-    }
-
-    const frontendUrl = getFrontendUrl();
-
-    console.log('🔐 Authentication required - redirecting to frontend:', frontendUrl);
-    
-    // Show message to user
-    const chatContainer = document.getElementById('chatContainer');
-    if (chatContainer) {
-        chatContainer.innerHTML = `
-            <div style="text-align: center; padding: 40px; color: #666; max-width: 500px; margin: 50px auto;">
-                <h2 style="color: #333; margin-bottom: 20px;">Authentication Required</h2>
-                <p style="margin-bottom: 20px;">Please sign in through the frontend application to access Pia, your financial empowerment assistant from Creating Wings.</p>
-                <a href="${frontendUrl}" style="display: inline-block; padding: 12px 24px; background: #007bff; color: white; text-decoration: none; border-radius: 5px; margin-top: 10px;">Go to Frontend →</a>
-                <p style="margin-top: 20px; font-size: 14px; color: #999;">Redirecting automatically in 3 seconds...</p>
-            </div>
-        `;
-    }
-    
-    // Also redirect after 3 seconds
-    setTimeout(() => {
-        window.location.href = frontendUrl;
-    }, 3000);
+        window.location.hostname === 'localhost'
+    );
 }
 
-function handleLogin() {
-    // Redirect to frontend for authentication
-    redirectToFrontend();
-}
+async function startSession() {
+    const fragment = new URLSearchParams(window.location.hash.slice(1));
+    const token = fragment.get('token');
+    const state = fragment.get('state');
+    const cameFromLoginSite = new URLSearchParams(window.location.search).has('userId');
 
-// Anonymous session creation removed - authentication required
-// Users must authenticate through frontend before accessing backend
+    // Drop sign-in details from the address bar and browser history
+    if (window.location.hash || window.location.search) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+    }
 
-async function createUserSession(userInfo) {
-    try {
-        console.log('Creating user session with info:', userInfo);
-        // Call FastAPI to create/update user and return user_id
-        const response = await fetch(`${API_BASE}/api/auth/callback`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                sub: userInfo.sub,
-                name: userInfo.name,
-                email: userInfo.email
-            })
-        });
-        
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
-            console.error('Failed to create user session:', error);
-            redirectToFrontend();
+    if (token) {
+        const expectedState = sessionStorage.getItem(SIGN_IN_STATE_KEY);
+        sessionStorage.removeItem(SIGN_IN_STATE_KEY);
+        if (!expectedState || state !== expectedState) {
+            showSignInPrompt('Please sign in to continue.');
             return;
         }
-        
-        const userData = await response.json();
-        console.log('User session created:', userData);
-        
-        userId = userData.user_id;
-        localStorage.setItem('userId', userId);
-        
-        // Modal removed - user authenticated
-        displayUserProfile(userData);
-        enableChat();
-        
-        // Update welcome message with personalized greeting
-        updateWelcomeMessage(userData.name);
+        clearSession();
+        authToken = token;
+        localStorage.setItem('authToken', token);
+        await loadSignedInUser();
+        return;
+    }
+
+    if (cameFromLoginSite) {
+        // Someone just signed in, possibly to a different account
+        clearSession();
+        signIn();
+        return;
+    }
+
+    authToken = localStorage.getItem('authToken');
+    if (authToken) {
+        await loadSignedInUser();
+        return;
+    }
+
+    if (isGuestAllowed()) {
+        await startGuestSession();
+        return;
+    }
+
+    clearSession();
+    signIn();
+}
+
+// Send the user to the login site, which returns a token if they are signed in
+function signIn() {
+    const attempts = Number(sessionStorage.getItem(SIGN_IN_ATTEMPTS_KEY)) || 0;
+    if (attempts >= MAX_SIGN_IN_ATTEMPTS) {
+        // Don't bounce between the two sites forever
+        showSignInPrompt('We could not sign you in. Please try again.');
+        return;
+    }
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const state = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    sessionStorage.setItem(SIGN_IN_ATTEMPTS_KEY, String(attempts + 1));
+    sessionStorage.setItem(SIGN_IN_STATE_KEY, state);
+    window.location.replace(`${getFrontendUrl()}/post-login?chat_state=${state}`);
+}
+
+function showSignInPrompt(text) {
+    sessionStorage.removeItem(SIGN_IN_ATTEMPTS_KEY);
+    const previous = document.getElementById('signInPrompt');
+    if (previous) previous.remove();
+
+    const prompt = document.createElement('div');
+    prompt.id = 'signInPrompt';
+    prompt.className = 'welcome-message';
+    const message = document.createElement('p');
+    message.textContent = text;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn-send';
+    button.textContent = 'Sign in';
+    button.addEventListener('click', signIn);
+    prompt.append(message, button);
+    document.getElementById('chatMessages').appendChild(prompt);
+    scrollToBottom();
+}
+
+async function loadSignedInUser() {
+    let response;
+    try {
+        response = await fetch(`${API_BASE}/api/user/me`, { headers: authHeaders() });
     } catch (error) {
-        console.error('Error creating user session:', error);
-        redirectToFrontend();
+        console.error('Could not load profile:', error);
+        showSignInPrompt('We could not reach Pia. Check your connection and try again.');
+        return;
     }
+
+    if (response.status === 401 || response.status === 404) {
+        // Token expired, or the account has not finished registering
+        clearSession();
+        signIn();
+        return;
+    }
+    if (!response.ok) {
+        console.error('Could not load profile:', response.status);
+        showSignInPrompt('Something went wrong on our side. Please try again in a moment.');
+        return;
+    }
+
+    sessionStorage.removeItem(SIGN_IN_ATTEMPTS_KEY);
+    openChat(await response.json());
 }
 
-async function initializeUser() {
+// Local development only: chat without Auth0
+async function startGuestSession() {
     try {
-        console.log('Initializing user with token:', authToken ? 'Token present' : 'No token');
-        
-        if (!authToken) {
-            console.error('❌ No auth token available - redirecting to frontend');
-            redirectToFrontend();
-            return;
+        const storedId = localStorage.getItem('userId') || '';
+        let response = null;
+        if (storedId.startsWith(GUEST_ID_PREFIX)) {
+            response = await fetch(`${API_BASE}/api/user/${encodeURIComponent(storedId)}`);
         }
-        
-        // Verify token and get user info
-        console.log('Calling /api/user/me with token');
-        const response = await fetch(`${API_BASE}/api/user/me`, {
-            headers: {
-                'Authorization': `Bearer ${authToken}`
-            }
-        });
-        
-        console.log('Response status:', response.status);
-        
-        if (!response.ok) {
-            const errorData = await response.json().catch(() => ({ detail: 'Unknown error' }));
-            console.error('API error response:', {
-                status: response.status,
-                statusText: response.statusText,
-                error: errorData
-            });
-            
-            if (response.status === 401) {
-                // Token expired or invalid
-                console.error('❌ Token is invalid or expired - redirecting to frontend');
-                localStorage.removeItem('authToken');
-                authToken = null;
-                redirectToFrontend();
-                return;
-            }
-            
-            if (response.status === 404) {
-                // User not found - this shouldn't happen now but handle it
-                console.error('❌ User not found in database - redirecting to frontend');
-                localStorage.removeItem('authToken');
-                authToken = null;
-                redirectToFrontend();
-                return;
-            }
-            
-            // Other errors
-            console.error('❌ Unexpected error:', errorData);
-            alert(`Authentication error: ${errorData.detail || response.statusText}. Redirecting to login...`);
-            localStorage.removeItem('authToken');
-            authToken = null;
-            redirectToFrontend();
-            return;
+        if (!response || !response.ok) {
+            response = await fetch(`${API_BASE}/api/user/anonymous`, { method: 'POST' });
         }
-        
-        const userData = await response.json();
-        console.log('User data received:', userData);
-        
-        userId = userData.user_id;
-        localStorage.setItem('userId', userId);
-        
-        // Modal removed - user authenticated
-        displayUserProfile(userData);
-        enableChat();
-        
-        // Update welcome message with personalized greeting
-        updateWelcomeMessage(userData.name);
-    } catch (error) {
-        console.error('Error initializing user:', error);
-        localStorage.removeItem('authToken');
-        authToken = null;
-        showLoginModal();
-    }
-}
-
-async function loadUserProfile(userId) {
-    console.log('📥 Loading user profile for userId:', userId);
-    try {
-        const profileUrl = `${API_BASE}/api/user/${encodeURIComponent(userId)}`;
-        const response = await fetch(profileUrl);
-        console.log('📡 API response status:', response.status);
-        console.log('📡 API URL:', profileUrl);
-        
         if (response.ok) {
-            const userData = await response.json();
-            console.log('✅ User data received:', userData);
-            console.log('✅ User name:', userData.name);
-            console.log('✅ User email:', userData.email);
-            
-            // Check if name is valid (not "Guest User" or empty)
-            if (userData.name && userData.name !== 'Guest User' && userData.name.trim() !== '') {
-                displayUserProfile(userData);
-                updateWelcomeMessage(userData.name);
-                enableChat();
-            } else {
-                console.warn('⚠️ User name is invalid or missing:', userData.name);
-                console.warn('⚠️ User data:', userData);
-                // Still show profile but with a default message
-                displayUserProfile(userData);
-                updateWelcomeMessage(userData.name || 'there');
-                enableChat();
-            }
-        } else {
-            const errorText = await response.text();
-            console.error('❌ Failed to load user profile:', response.status, errorText);
-            console.error('❌ Response headers:', response.headers);
-            redirectToFrontend();
+            openChat(await response.json());
+            return;
         }
     } catch (error) {
-        console.error('❌ Error loading user profile:', error);
-        console.error('❌ Error stack:', error.stack);
-        redirectToFrontend();
+        console.error('Could not create dev guest session:', error);
     }
+    signIn();
+}
+
+function openChat(userData) {
+    userId = userData.user_id;
+    localStorage.setItem('userId', userId);
+    displayUserProfile(userData);
+    updateWelcomeMessage(userData.name);
+    enableChat();
 }
 
 function displayUserProfile(userData) {
-    console.log('🎨 Displaying user profile:', userData);
     const userProfile = document.getElementById('userProfile');
     const userName = document.getElementById('userName');
     const userEmail = document.getElementById('userEmail');
@@ -465,7 +309,7 @@ function displayUserProfile(userData) {
 
 
     const editProfileUrl = () =>
-        `${getFrontendUrl()}/edit-profile?userId=${encodeURIComponent(userData.user_id || "")}`;
+        `${getFrontendUrl()}/edit-profile`;
 
     userProfile.onclick = () => {
         window.location.href = editProfileUrl();
@@ -485,11 +329,12 @@ function displayUserProfile(userData) {
 }
 
 function updateWelcomeMessage(userName) {
-    console.log('💬 Updating welcome message for:', userName);
     const welcomeMessage = document.getElementById('welcomeMessage');
     if (welcomeMessage) {
         const name = userName || 'there';
-        welcomeMessage.innerHTML = `<p>Hi ${name}! I'm Pia, your financial empowerment assistant from Creating Wings. How can I help you today?</p>`;
+        const greeting = document.createElement('p');
+        greeting.textContent = `Hi ${name}! I'm Pia, your financial empowerment assistant from Creating Wings. How can I help you today?`;
+        welcomeMessage.replaceChildren(greeting);
         console.log('✅ Welcome message updated');
     } else {
         console.error('❌ welcomeMessage element not found');
@@ -497,7 +342,6 @@ function updateWelcomeMessage(userName) {
 }
 
 function enableChat() {
-    console.log('🔓 Enabling chat...', { userId });
     
     const chatInputContainer = document.getElementById('chatInputContainer');
     const chatInput = document.getElementById('chatInput');
@@ -524,13 +368,6 @@ function enableChat() {
     
     console.log('✅ Chat enabled!');
     
-    // If no userId, redirect to frontend for authentication
-    if (!userId || userId === null || userId === undefined) {
-        console.log('❌ No userId found - authentication required');
-        redirectToFrontend();
-        return;
-    }
-
     // Load current risk assessment state and restore conversation memory for this user
     fetchUserRiskStatus(userId);
     loadConversationHistory(userId);
@@ -538,7 +375,7 @@ function enableChat() {
 
 async function loadConversationHistory(uid) {
     try {
-        const res = await fetch(`${API_BASE}/api/conversation/${encodeURIComponent(uid)}`);
+        const res = await fetch(`${API_BASE}/api/conversation/${encodeURIComponent(uid)}`, { headers: authHeaders() });
         if (!res.ok) return;
         const data = await res.json();
         const history = data.conversation || [];
@@ -560,7 +397,7 @@ async function loadConversationHistory(uid) {
 
 async function fetchUserRiskStatus(uid) {
     try {
-        const res = await fetch(`${API_BASE}/api/risk/${encodeURIComponent(uid)}`);
+        const res = await fetch(`${API_BASE}/api/risk/${encodeURIComponent(uid)}`, { headers: authHeaders() });
         if (res.ok) {
             const payload = await res.json();
             updateRiskStatusBar(payload);
@@ -643,10 +480,9 @@ async function sendMessage() {
     const chatInput = document.getElementById('chatInput');
     const message = chatInput.value.trim();
     
-    if (!message || isWaitingForResponse || !userId) {
-        if (!userId) {
-            redirectToFrontend();
-        }
+    if (!message || isWaitingForResponse) return;
+    if (!userId) {
+        showSignInPrompt('Please sign in to continue.');
         return;
     }
     
@@ -654,7 +490,7 @@ async function sendMessage() {
     chatInput.value = '';
     
     // Add user message to chat
-    addMessage('user', message);
+    const userMessageId = addMessage('user', message);
     
     // Remove thinking indicator - we'll use streaming instead
     // Disable input while waiting
@@ -681,13 +517,9 @@ async function sendMessage() {
         
         // Use streaming endpoint
         const headers = {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            ...authHeaders()
         };
-        
-        // Add Authorization header only if token is available
-        if (authToken) {
-            headers['Authorization'] = `Bearer ${authToken}`;
-        }
         
         const response = await fetch(`${API_BASE}/api/chat/stream`, {
             method: 'POST',
@@ -696,14 +528,13 @@ async function sendMessage() {
         });
         
         if (!response.ok) {
-            if (response.status === 401 || response.status === 403) {
-                // Authentication error
-                console.error('Authentication failed, showing login');
-                localStorage.removeItem('authToken');
-                localStorage.removeItem('userId');
-                authToken = null;
-                userId = null;
-                redirectToFrontend();
+            if ([401, 403, 404].includes(response.status)) {
+                // Signed out or expired: give the message back so it isn't lost
+                clearSession();
+                removeMessage(assistantMessageId);
+                removeMessage(userMessageId);
+                chatInput.value = message;
+                showSignInPrompt('Your session has ended. Please sign in again to continue.');
                 return;
             }
             const errorData = await response.json().catch(() => ({ detail: 'Unknown error' }));
@@ -792,11 +623,8 @@ function renderMarkdown(text) {
     
     let html = text;
     
-    // Escape HTML first (but preserve existing tags from streaming)
-    const hasTags = /<[^>]+>/.test(html);
-    if (!hasTags) {
-        html = html.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }
+    // Escape HTML first: messages are text, never markup
+    html = html.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     
     // Headers (must be before other processing)
     html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
@@ -903,13 +731,7 @@ function addMessage(role, content, className = '') {
     messageDiv.id = messageId;
     messageDiv.className = `message ${role} ${className}`;
     
-    // Check if content contains HTML (from markdown rendering)
-    if (className === 'streaming' || content.includes('<')) {
-        messageDiv.innerHTML = content || '';
-    } else {
-        // Render markdown for non-streaming messages
-        messageDiv.innerHTML = renderMarkdown(content);
-    }
+    messageDiv.innerHTML = renderMarkdown(content);
     
     messagesContainer.appendChild(messageDiv);
     scrollToBottom();

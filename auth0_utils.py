@@ -21,7 +21,7 @@ from typing import Optional, Dict
 from fastapi import HTTPException, status
 from functools import lru_cache
 import logging
-import json
+import time
 
 from config import Config   # stores auth0 settings like AUTH0_DOMAIN, AUTH0_AUDIENCE, etc.
 
@@ -32,7 +32,7 @@ def _require_auth0_config():
     if not Config.AUTH0_DOMAIN:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Auth0 is not configured (set AUTH0_DOMAIN in .env). For local testing without login, use POST /api/user/anonymous and /api/chat with user_id.",
+            detail="Auth0 is not configured (set AUTH0_DOMAIN in .env). For local testing without login, use a guest session (POST /api/user/anonymous).",
         )
 
 
@@ -55,6 +55,22 @@ def get_jwks():
             detail="Unable to verify authentication"
         )
 
+# Auth0 rotates its signing keys, so an unknown key id triggers a re-fetch,
+# at most once a minute so that bad tokens can't flood Auth0 with requests.
+_JWKS_REFRESH_SECONDS = 60
+_last_jwks_refresh = 0.0
+
+
+def _refresh_jwks() -> Optional[Dict]:
+    global _last_jwks_refresh
+    now = time.monotonic()
+    if _last_jwks_refresh and now - _last_jwks_refresh < _JWKS_REFRESH_SECONDS:
+        return None
+    _last_jwks_refresh = now
+    get_jwks.cache_clear()
+    return get_jwks()
+
+
 # Extract the RSA key from JWKS that matches the token's kid, then verify the token's signature and claims
 def get_rsa_key(token: str) -> Dict:
     """Get the RSA key from JWKS that matches the token"""
@@ -68,17 +84,15 @@ def get_rsa_key(token: str) -> Dict:
             detail="Invalid token format"
         )
     
-    rsa_key = {}
-    for key in jwks["keys"]:
-        if key["kid"] == unverified_header["kid"]:
-            rsa_key = {
-                "kty": key["kty"],
-                "kid": key["kid"],
-                "use": key["use"],
-                "n": key["n"],
-                "e": key["e"]
-            }
-            break
+    kid = unverified_header.get("kid")
+
+    def find_key(key_set: Optional[Dict]) -> Dict:
+        for key in (key_set or {}).get("keys", []):
+            if kid and key["kid"] == kid:
+                return {name: key[name] for name in ("kty", "kid", "use", "n", "e")}
+        return {}
+
+    rsa_key = find_key(jwks) or find_key(_refresh_jwks())
     
     if not rsa_key:
         raise HTTPException(
@@ -159,6 +173,8 @@ def verify_token(token: str) -> Optional[Dict]:
 
         return payload
         
+    except HTTPException:
+        raise
     except ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -195,6 +211,48 @@ def get_current_user(token: Optional[str] = None) -> Dict:
     payload = verify_token(token)
     return payload
 
+
+
+def get_verified_profile(authorization: str, auth0_sub: str) -> Dict:
+    """
+    Ask Auth0 for the email of the user this access token belongs to.
+
+    Access tokens for our API don't carry the email, so it is read from Auth0's
+    /userinfo endpoint rather than trusted from the client.
+    """
+    unavailable = HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Unable to confirm your email with the sign-in service. Please try again.",
+    )
+    token = authorization[7:] if authorization.startswith("Bearer ") else authorization
+    try:
+        response = requests.get(
+            f"https://{Config.AUTH0_DOMAIN}/userinfo",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        profile = response.json() if response.status_code == 200 else None
+    except (requests.RequestException, ValueError) as e:
+        logger.error("Auth0 userinfo error: %s", type(e).__name__)
+        raise unavailable
+
+    if profile is None:
+        logger.error("Auth0 userinfo failed: status=%s", response.status_code)
+        if response.status_code in (401, 403):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Please sign in again.",
+            )
+        raise unavailable
+    if profile.get("sub") != auth0_sub or not profile.get("email"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your sign-in did not include an email address.",
+        )
+    return {
+        "email": profile["email"],
+        "email_verified": profile.get("email_verified") is True,
+    }
 
 
 def auth0_management_is_configured() -> bool:
