@@ -28,6 +28,7 @@ Read the user's message and decide, for each risk factor below, whether the user
 
 Rules:
 - "yes": the user clearly states or plainly describes it (paraphrase counts: "he put his hands around my neck" = strangulation).
+  The user does not have to name who did it: "I was strangled last night" is "yes" for strangulation.
 - "no": the user clearly says it has NOT happened / is not true.
 - "unknown": not mentioned, ambiguous, or the user declines to answer. Never guess. Silence is NOT "no".
 - Only judge the abuser's behaviour toward the user (and their children where stated).
@@ -114,16 +115,31 @@ def gemini_complete(api_key: str, model_name: str = "gemini-2.5-flash") -> Calla
 # Quick heuristic for whether a message has any interpersonal/safety/financial-control
 # cues worth sending to the 28-factor LLM extractor, avoiding unnecessary latency on
 # pure investment/401k math questions when no risk session is active yet.
+#
+# Survivors rarely use the bare verb ("I was strangled", "he keeps threatening me"),
+# so action words are stems that match any ending. Short words that would match
+# unrelated text as stems (he, ex, wall...) are listed exactly. This is only a gate:
+# a false match costs one LLM call, a miss hides a danger. When unsure, add the word.
+_CUE_STEMS = (
+    "husband", "partner", "boyfriend", "girlfriend", "spous", "fianc",
+    "hurt", "hit", "slap", "push", "shov", "grab", "drag", "chok", "strangl", "suffocat", "smother",
+    "neck", "throat", "breath", "beat", "punch", "kick", "bruis", "injur", "bleed", "unconscious", "hospital",
+    "attack", "assault", "rape", "raping", "rapist", "molest", "forc", "stab", "shoot", "burn",
+    "weapon", "gun", "knife", "knive",
+    "threat", "kill", "murder", "afraid", "scar", "fear", "terrif", "unsafe", "danger", "safe", "stalk", "follow",
+    "watch", "control", "isolat", "track", "phone", "messag", "password", "forbid", "jealous", "possess",
+    "pregnan", "child", "kid", "custody", "immigra", "deport",
+    "insult", "yell", "scream", "humiliat", "crazy", "gasli", "break", "broke",
+    "abus", "violen", "coerc", "trap", "leav", "escap", "hide", "hiding", "secret",
+)
+_CUE_WORDS = (
+    "he", "him", "his", "she", "her", "ex", "exes", "wife", "wives",
+    "die", "dies", "died", "dying", "bled", "blood", "shot", "threw", "throw", "throws", "thrown", "throwing",
+    "forbade", "visa", "account", "accounts", "allow", "allows", "allowed", "wall", "walls", "door", "doors",
+    "left", "hid", "let me", "lets me", "stop me", "stops me", "stopped me", "passed out", "blacked out",
+)
 _RISK_CUE_RE = re.compile(
-    r"\b("
-    r"husband|partner|boyfriend|ex|spouse|wife|fiance|he|him|his|"
-    r"hurt|hit|slap|push|choke|strangl|neck|beat|punch|kick|bruise|injur|weapon|gun|knife|"
-    r"threat|kill|die|afraid|scared|fear|unsafe|danger|safe|stalk|follow|watch|"
-    r"control|isolat|track|phone|message|password|account|allow|forbid|let me|stop me|"
-    r"jealous|possess|pregnant|child|kids|custody|immigra|visa|"
-    r"insult|yell|scream|humiliat|crazy|gaslight|break|wall|door|"
-    r"abuse|abusive|violent|violence|coerc|trapped|leave|leaving|escape|hide|secret"
-    r")\b",
+    r"\b(?:(?:" + "|".join(_CUE_STEMS) + r")\w*|(?:" + "|".join(_CUE_WORDS) + r")\b)",
     re.I,
 )
 
@@ -156,9 +172,13 @@ def interpret_followup(reply: str, factor_id: str, extractor: Extractor | None) 
         quick = None
 
     extra: Answers = {}
-    if extractor and len(reply.split()) > 3:
+    # A short reply that isn't a plain yes/no/skip ("he strangled me") may itself be a disclosure.
+    if extractor and (quick is None or len(reply.split()) > 3):
         extra = {k: v for k, v in extractor.extract(reply).items() if v != Answer.UNKNOWN}
 
-    if quick is not None:
+    # "Not sure if it counts, but he grabbed my throat" opens like a skip or a no.
+    # Don't let that opening erase something the user went on to disclose.
+    disclosed = extra.get(factor_id) == Answer.YES
+    if quick is not None and not disclosed:
         extra[factor_id] = quick
     return extra
